@@ -23,7 +23,7 @@ Rust 身份认证中心，基于 Axum / SeaORM / Redis，提供 OAuth2 / OpenID 
 - Rust 1.100.1+ (edition 2024)
 - PostgreSQL 18+（schema 使用 `uuidv7()`）
 - Redis
-- Node.js 24.11+ / pnpm 11.25（构建 React 前端）；部署初始化需 Python 3
+- Node.js 24.11+ / pnpm 12.30.1（构建 React 前端）；部署初始化需 Python 3
 
 ## 快速开始
 
@@ -39,7 +39,7 @@ cp services/user-center/config/bootstrap.toml.example services/user-center/confi
 make bootstrap
 
 # 4. 构建前端（Rust 服务直接读取 frontend/dist）
-npm install --global pnpm@11.25.0 # 或使用 corepack
+npm install --global pnpm@12.30.1 # 或使用 corepack
 bash scripts/build-frontend.sh
 
 # 5. 启动

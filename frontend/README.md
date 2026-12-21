@@ -4,7 +4,7 @@ React + TypeScript 7 + Vite 8 + MUI 9. Visual foundations come from [Minimal Fre
 
 ## Development
 
-Node.js 24.11+ and pnpm 11.25:
+Node.js 24.11+ and pnpm 12.30.1:
 
 ```sh
 pnpm install --frozen-lockfile

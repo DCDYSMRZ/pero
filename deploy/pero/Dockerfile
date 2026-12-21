@@ -1,6 +1,6 @@
 FROM docker.io/library/node:24-bookworm-slim AS frontend
 WORKDIR /frontend
-RUN npm install --global pnpm@11.25.0
+RUN npm install --global pnpm@12.30.1
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY frontend/ ./
