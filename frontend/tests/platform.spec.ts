@@ -1811,7 +1811,7 @@ test("notification operations filter records and confirm safe retries", async ({
   await expect(page.getByText("Invalid notification endpoint")).toBeVisible();
 });
 
-test("admission pages preserve application policy and explicit account closure confirmation", async ({
+test("admission pages preserve application policy and keep account closure out of applications", async ({
   page,
 }) => {
   await mock(page, {
@@ -1867,8 +1867,40 @@ test("admission pages preserve application policy and explicit account closure c
   expect(values.get("version")).toBe("2");
   expect(values.get("approval_required")).toBe("true");
   await page.goto("/account/applications");
-  await page.getByLabel("输入当前用户名确认").fill("lin");
-  await page.getByRole("button", { name: "注销账户", exact: true }).click();
+  await expect(page.getByRole("button", { name: "退出应用" })).toBeVisible();
+  await expect(page.getByText("注销账户", { exact: true })).toHaveCount(0);
+});
+
+test("account security requires the current username and explicit confirmation to close an account", async ({
+  page,
+}) => {
+  await mock(page);
+  await page.goto("/account/security");
+  const panel = page.getByRole("region", { name: "注销账户" });
+  const open = panel.getByRole("button", { name: "注销账户", exact: true });
+  const input = panel.getByLabel("输入当前用户名确认");
+  const submit = panel.getByRole("button", { name: "永久注销账户" });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(open).toHaveAttribute("aria-expanded", "false");
+    await expect(input).toBeHidden();
+    await open.click();
+    await expect(input).toHaveValue("");
+    await expect(panel.getByText(/输入当前用户名 lin/)).toBeVisible();
+    await expect(panel.getByRole("alert")).toContainText("此操作不可恢复");
+    await expect(submit).toBeInViewport();
+    expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(
+      0,
+    );
+    await input.fill("林知远");
+    await submit.click();
+    await expect(input).toHaveAccessibleDescription("确认用户名不匹配。");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await panel.getByRole("button", { name: "取消" }).click();
+  }
+  await open.click();
+  await input.fill("lin");
+  await submit.click();
   const dialog = page.getByRole("dialog");
   await expect(
     dialog.getByText("确认删除个人资料并撤销全部访问资格？"),
@@ -1878,9 +1910,11 @@ test("admission pages preserve application policy and explicit account closure c
       r.method() === "POST" && new URL(r.url()).pathname === "/account/close",
   );
   await dialog.getByRole("button", { name: "确认", exact: true }).click();
-  expect(
-    new URLSearchParams((await close).postData()!).get("confirmation"),
-  ).toBe("lin");
+  const request = await close;
+  const values = new URLSearchParams(request.postData()!);
+  expect(values.get("confirmation")).toBe("lin");
+  expect(values.get("csrf_token")).toBe("csrf-test");
+  expect(request.headers()["x-pero-return-to"]).toBe("/account/security");
 });
 
 test("security notices, cards and footer actions keep their spacing and alignment", async ({
@@ -1911,6 +1945,7 @@ test("security notices, cards and footer actions keep their spacing and alignmen
     const card = page.locator("main .MuiCard-root");
     const setup = page.getByRole("button", { name: "开始设置", exact: true });
     await expect(setup).toBeVisible();
+    await expect(page.getByText("注销账户", { exact: true })).toHaveCount(0);
     const n = (await notice.boundingBox())!;
     const c = (await card.boundingBox())!;
     expect(c.y - n.y - n.height).toBeGreaterThanOrEqual(20);

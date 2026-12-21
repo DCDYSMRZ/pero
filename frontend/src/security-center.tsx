@@ -1,6 +1,6 @@
 import { Passkeys } from "./passkeys";
 import { AuthLayout } from "./components/auth-layout";
-import { SecurityOverview } from "./security-overview";
+import { AccountClosure, SecurityOverview } from "./security-overview";
 import { HistoryOutlined } from "@mui/icons-material";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AdminPermissions } from "./admin-permissions";
@@ -102,7 +102,8 @@ export function SecurityCenter({
     !d.codes.length &&
     !challengeExpired;
   const [managing, setManaging] = useState(false);
-  const showSetup = !overview || managing || !!d.secret;
+  const showOverview = overview && !d.secret;
+  const showSetup = !showOverview || managing;
   const formSection = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (managing) formSection.current?.focus();
@@ -365,10 +366,10 @@ export function SecurityCenter({
           {t("重新验证身份")}
         </Button>
       )}
-      {overview && !d.secret && (
+      {showOverview && (
         <Passkeys data={d} mutate={mutate} ask={ask} editor={editor} />
       )}
-      {overview && !d.secret ? (
+      {showOverview ? (
         <SecurityOverview
           data={d}
           managing={managing}
@@ -427,6 +428,9 @@ export function SecurityCenter({
           </>
         )}
       </Stack>
+      {showOverview && d.layout?.user_username && (
+        <AccountClosure username={d.layout.user_username} ask={ask} />
+      )}
     </>
   );
   return standalone ? <AuthLayout wide>{content}</AuthLayout> : content;

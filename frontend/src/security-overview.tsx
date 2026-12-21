@@ -5,18 +5,19 @@ import {
   FingerprintOutlined,
   KeyOutlined,
   MailOutlineRounded,
+  PersonRemoveOutlined,
   SecurityOutlined,
   VerifiedUserOutlined,
 } from "@mui/icons-material";
-import { Box, Button, Stack, Typography } from "@mui/material";
-import type { ReactNode } from "react";
+import { Alert, Box, Button, Card, Stack, Typography } from "@mui/material";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { FieldsForm } from "./forms";
 import { date } from "./api";
 import { deviceName } from "./components/device-name";
 import type { ViewDataMap } from "./contracts";
 import { t } from "./i18n";
-import { Panel } from "./shared";
+import { Panel, type Actions } from "./shared";
 
 function SecurityRow({
   icon,
@@ -48,6 +49,104 @@ function SecurityRow({
         </Button>
       )}
     </div>
+  );
+}
+
+export function AccountClosure({
+  username,
+  ask,
+}: { username: string } & Pick<Actions, "ask">) {
+  const [expanded, setExpanded] = useState(false);
+  const form = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (expanded) form.current?.scrollIntoView({ block: "nearest" });
+  }, [expanded]);
+  return (
+    <Card
+      component="section"
+      aria-labelledby="account-closure-title"
+      sx={{ mt: "var(--panel-gap)", p: { xs: 2, sm: 2.625 } }}
+    >
+      <Stack
+        direction={{ xs: "column", sm: "row" }}
+        sx={{ alignItems: { sm: "center" }, gap: 2 }}
+      >
+        <Box sx={{ flex: 1 }}>
+          <Typography component="h2" variant="h6" id="account-closure-title">
+            {t("注销账户")}
+          </Typography>
+          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+            {t("注销账户会移除个人资料并退出所有会话。")}
+          </Typography>
+        </Box>
+        <Button
+          variant="outlined"
+          color={expanded ? "inherit" : "error"}
+          startIcon={!expanded && <PersonRemoveOutlined />}
+          aria-expanded={expanded}
+          aria-controls="account-closure-form"
+          onClick={() => setExpanded(!expanded)}
+          sx={(theme) => ({
+            minHeight: 44,
+            ...(!expanded &&
+              theme.applyStyles("light", { color: "error.dark" })),
+          })}
+        >
+          {t(expanded ? "取消" : "注销账户")}
+        </Button>
+      </Stack>
+      <div id="account-closure-form" ref={form} hidden={!expanded}>
+        {expanded && (
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: { md: "1fr 1fr" },
+              alignItems: "start",
+              gap: 3,
+              mt: 2.5,
+              pt: 2.5,
+              borderTop: 1,
+              borderColor: "divider",
+              overflowWrap: "anywhere",
+              '& button[type="submit"]': (theme) =>
+                theme.applyStyles("light", {
+                  bgcolor: "error.dark",
+                  "&:hover": { bgcolor: "error.darker" },
+                }),
+            }}
+          >
+            <Alert severity="warning">
+              {t(
+                "此操作不可恢复。所有应用资格和登录凭据将被撤销；管理员须先移除管理员身份。",
+              )}
+            </Alert>
+            <FieldsForm
+              fields={[
+                {
+                  name: "confirmation",
+                  label: t("输入当前用户名确认"),
+                  hint: t("输入当前用户名 {{0}} 以确认。", { "0": username }),
+                  required: true,
+                  autoComplete: "off",
+                  validate: (value) =>
+                    value === username ? undefined : "确认用户名不匹配。",
+                },
+              ]}
+              submit={async (values) => {
+                ask(
+                  "永久注销账户",
+                  "/account/close",
+                  values,
+                  "确认删除个人资料并撤销全部访问资格？",
+                );
+              }}
+              label={t("永久注销账户")}
+              submitColor="error"
+            />
+          </Box>
+        )}
+      </div>
+    </Card>
   );
 }
 

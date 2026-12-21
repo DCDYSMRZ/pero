@@ -1097,37 +1097,6 @@ export function Admission({
           }}
         />
       </Panel>
-      <Panel
-        title={t("注销账户")}
-        description={t("注销账户会移除个人资料并退出所有会话。")}
-      >
-        <Alert severity="warning" sx={{ mb: 2 }}>
-          {t(
-            "此操作不可恢复。所有应用资格和登录凭据将被撤销；管理员须先移除管理员身份。",
-          )}
-        </Alert>
-        <FieldsForm
-          fields={[
-            {
-              name: "confirmation",
-              label: t("输入当前用户名确认"),
-              hint: t("输入当前用户名 {{0}} 以确认。", { "0": data.username }),
-              required: true,
-            },
-          ]}
-          submit={(v) => {
-            ask(
-              "永久注销账户",
-              "/account/close",
-              v,
-              "确认删除个人资料并撤销全部访问资格？",
-            );
-            return Promise.resolve();
-          }}
-          label={t("注销账户")}
-          submitColor="error"
-        />
-      </Panel>
     </>
   );
 }
