@@ -42,6 +42,8 @@ struct IntegrationView {
     app: AppSummary,
     clients: Vec<ClientSummary>,
     selected_client: Option<Uuid>,
+    diagnostic_tenants: Vec<crate::service::tenant_context::TenantChoice>,
+    test_tenant_id: Option<Uuid>,
     issuer: String,
     callback_uri: String,
     checks: Vec<Check>,
@@ -57,7 +59,7 @@ pub async fn get(
     Path(id): Path<Uuid>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    match page(&state, jar, admin, id, query, false).await {
+    match page(&state, jar, admin, id, query, None).await {
         Ok(response) => response,
         Err(e) => util::management_response(Err(e)),
     }
@@ -68,7 +70,7 @@ async fn page(
     admin: AdminContext,
     id: Uuid,
     query: ListQuery,
-    success: bool,
+    success: Option<crate::cache::key::DiagnosticWorkspace>,
 ) -> Result<Response, ManagementError> {
     let app = apps::Entity::find_by_id(id)
         .one(&state.db)
@@ -105,6 +107,7 @@ async fn page(
         },
     ];
     let callback_uri = callback_uri(state);
+    let mut diagnostic_tenants = Vec::new();
     if let Some(c) = selected {
         checks.push(Check {
             code: "client_active",
@@ -119,6 +122,14 @@ async fn page(
                 .any(|s| s == crate::service::client::DEVICE_GRANT)
                 || c.grant_types.iter().any(|s| s == "authorization_code"))
     }) {
+        if !app.system
+            && c.grant_types
+                .iter()
+                .any(|grant| grant == "authorization_code")
+        {
+            diagnostic_tenants =
+                crate::service::tenant_context::choices(&state.db, admin.user.id, id).await?;
+        }
         checks.extend([
             Check {
                 code: "openid",
@@ -155,12 +166,23 @@ async fn page(
     }
     let selected_client = selected.map(|c| c.id);
     let mut test = query.test.unwrap_or_default();
+    let mut test_tenant_id = success.and_then(|workspace| workspace.id());
     let mut expired = query.test_error == "expired";
     let test_ready = if test.is_empty() {
         false
     } else {
         match integration::flow(state, &test, &admin.session, id).await {
-            Ok(value) if Some(value.client_id) == selected_client => value.code.is_some(),
+            Ok(value) if Some(value.client_id) == selected_client && value.code.is_some() => {
+                test_tenant_id = value.binding.and_then(|b| b.workspace.id());
+                if test_tenant_id.is_some_and(|id| !diagnostic_tenants.iter().any(|t| t.id == id)) {
+                    test.clear();
+                    test_tenant_id = None;
+                    expired = true;
+                    false
+                } else {
+                    true
+                }
+            }
             Ok(_) | Err(ManagementError::Invalid("integration_test_expired")) => {
                 test.clear();
                 expired = true;
@@ -187,7 +209,9 @@ async fn page(
             checks,
             test,
             test_ready,
-            test_success: success,
+            diagnostic_tenants,
+            test_tenant_id,
+            test_success: success.is_some(),
             error: if expired {
                 "integration_test_expired".into()
             } else if query.test_error == "access_denied" {
@@ -207,6 +231,7 @@ pub struct Input {
     csrf_token: String,
     action: String,
     client_id: Uuid,
+    tenant_id: Option<Uuid>,
     #[serde(default)]
     test: String,
     client_secret: Option<String>,
@@ -223,10 +248,10 @@ pub async fn post(
         return r;
     }
     let result = match input.action.as_str() {
-        "start" => integration::start(&state, &admin.session, id, input.client_id)
+        "start" => integration::start(&state, &admin.session, id, input.client_id, input.tenant_id)
             .await
             .map(|url| axum::Json(serde_json::json!({"redirect":url})).into_response()),
-        "finish" => match integration::finish(
+        "finish" if input.tenant_id.is_none() => match integration::finish(
             &state,
             &admin.session,
             id,
@@ -237,7 +262,7 @@ pub async fn post(
         )
         .await
         {
-            Ok(()) => {
+            Ok(workspace) => {
                 page(
                     &state,
                     jar,
@@ -247,7 +272,7 @@ pub async fn post(
                         client: Some(input.client_id),
                         ..Default::default()
                     },
-                    true,
+                    Some(workspace),
                 )
                 .await
             }
@@ -262,7 +287,7 @@ pub async fn post(
                         test_error: "expired".into(),
                         ..Default::default()
                     },
-                    false,
+                    None,
                 )
                 .await
             }

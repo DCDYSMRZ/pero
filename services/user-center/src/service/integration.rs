@@ -1,8 +1,9 @@
 //! Diagnostic state and token verification. HTTP handlers own authentication and rendering.
+use super::tenant_context::{self, TenantContext};
 use crate::{
-    cache::key::IntegrationTestValue as TestFlow,
+    cache::key::{DiagnosticBinding, DiagnosticWorkspace, IntegrationTestValue as TestFlow},
     db::{
-        entity::{authorization_requests, oauth_clients, refresh_tokens},
+        entity::{authorization_requests, oauth_clients},
         enums::{CommonStatus, OauthClientType},
     },
     service::{
@@ -11,7 +12,7 @@ use crate::{
     },
     state::{app::AppState, session::SsoSession},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 pub fn callback_uri(state: &AppState) -> String {
     pero_utils::oauth::url::issuer_endpoint(&state.config.oidc.issuer, "oauth2/diagnostic/callback")
@@ -27,6 +28,62 @@ async fn client(
         .await?
         .ok_or(ManagementError::Invalid("not_found"))
 }
+const EXPIRED: ManagementError = ManagementError::Invalid("integration_test_expired");
+const RESELECT: ManagementError = ManagementError::Invalid("integration_tenant_selection_required");
+
+impl DiagnosticWorkspace {
+    pub(crate) fn from_context(context: Option<&TenantContext>) -> Self {
+        match context {
+            None => Self::System,
+            Some(t) => Self::Tenant {
+                id: t.tenant_id,
+                version: t.tenant_version,
+                member_version: t.tenant_member_version,
+            },
+        }
+    }
+
+    pub(crate) fn id(self) -> Option<Uuid> {
+        match self {
+            Self::System => None,
+            Self::Tenant { id, .. } => Some(id),
+        }
+    }
+}
+
+impl TestFlow {
+    fn current(&self, session: &SsoSession) -> bool {
+        self.session_id == session.id
+            && self.user_id == session.user_id
+            && self.binding.as_ref().is_some_and(|binding| {
+                binding.expires_at > time::OffsetDateTime::now_utc().unix_timestamp()
+            })
+    }
+}
+
+pub(crate) async fn request_binding(
+    cache: &pero_cache_redis::RedisCacheStore,
+    session: &SsoSession,
+    request: &authorization_requests::Model,
+) -> Result<Option<DiagnosticBinding>, pero_error::AppError> {
+    let Some(ticket) = &request.client_state else {
+        return Ok(None);
+    };
+    let key = crate::cache::key::integration_test.key(&pero_utils::crypto::sha256_hex(ticket))?;
+    Ok(cache
+        .get(key)
+        .await?
+        .filter(|v| {
+            v.current(session)
+                && v.app_id == request.app_id
+                && v.client_id == request.client_id
+                && v.code.is_none()
+                && Some(&v.nonce) == request.nonce.as_ref()
+        })
+        .and_then(|v| v.binding)
+        .filter(|b| b.request_id == request.id && b.workspace.id() == request.tenant_id))
+}
+
 pub async fn flow(
     state: &AppState,
     ticket: &str,
@@ -38,7 +95,7 @@ pub async fn flow(
         .cache
         .get(key)
         .await?
-        .filter(|v| v.user_id == session.user_id && v.session_id == session.id && v.app_id == app)
+        .filter(|v| v.current(session) && v.app_id == app)
         .ok_or(ManagementError::Invalid("integration_test_expired"))
 }
 
@@ -47,10 +104,12 @@ pub async fn start(
     session: &SsoSession,
     app_id: Uuid,
     client_id: Uuid,
+    requested: Option<Uuid>,
 ) -> Result<String, ManagementError> {
     let c = client(state, app_id, client_id).await?;
 
     if c.status != CommonStatus::Active
+        || c.purpose != "user"
         || !c.redirect_uris.contains(&callback_uri(state))
         || !c.scopes.iter().any(|s| s == "openid")
         || !c.grant_types.iter().any(|s| s == "authorization_code")
@@ -61,15 +120,7 @@ pub async fn start(
     }
     let pair = pero_utils::oauth::pkce::PkcePair::generate();
     let ticket = pero_utils::crypto::generate_nonce();
-    let value = TestFlow {
-        user_id: session.user_id,
-        session_id: session.id,
-        app_id,
-        client_id: c.id,
-        verifier: pair.code_verifier,
-        nonce: pero_utils::crypto::generate_nonce(),
-        code: None,
-    };
+    let nonce = pero_utils::crypto::generate_nonce();
     // Validate app policy and create the internal request directly; the public
     // authorize endpoint always creates ordinary requests regardless of state.
     let app = state
@@ -80,21 +131,35 @@ pub async fn start(
             super::oauth::OAuthError::Internal(error) => ManagementError::Credential(error),
             _ => ManagementError::Invalid("integration_configuration_required"),
         })?;
-    // Diagnostics exercise a concrete workspace. Prefer the user's personal
-    // workspace when permitted; never create a tenant-less non-system grant.
-    let tenant_id = if app.system {
-        None
+    let access = super::access::active_app_access(&state.db, session.user_id, app_id)
+        .await?
+        .ok_or(RESELECT)?;
+    let workspace = if app.system {
+        if requested.is_some() {
+            return Err(RESELECT);
+        }
+        DiagnosticWorkspace::System
     } else {
-        let choices =
-            crate::service::tenant_context::choices(&state.db, session.user_id, app_id).await?;
-        let selected = choices
-            .iter()
-            .find(|choice| choice.kind == "personal")
-            .or_else(|| (choices.len() == 1).then(|| &choices[0]))
-            .ok_or(ManagementError::Invalid(
-                "integration_tenant_selection_required",
-            ))?;
-        Some(selected.id)
+        let id = match requested {
+            Some(id) => id,
+            None => {
+                let choices = tenant_context::choices(&state.db, session.user_id, app_id).await?;
+                match choices.as_slice() {
+                    [only] => only.id,
+                    _ => {
+                        choices
+                            .iter()
+                            .find(|t| t.kind == "personal")
+                            .ok_or(RESELECT)?
+                            .id
+                    }
+                }
+            }
+        };
+        let tenant = tenant_context::active(&state.db, session.user_id, app_id, id)
+            .await?
+            .ok_or(RESELECT)?;
+        DiagnosticWorkspace::from_context(Some(&tenant))
     };
     let request = crate::db::helper::auth_request::create(
         &state.db,
@@ -102,11 +167,11 @@ pub async fn start(
             diagnostic_session_id: Some(session.id),
             client_id: c.id,
             app_id,
-            tenant_id,
+            tenant_id: workspace.id(),
             redirect_uri: callback_uri(state),
             scopes: vec!["openid".into()],
             client_state: Some(ticket.clone()),
-            nonce: Some(value.nonce.clone()),
+            nonce: Some(nonce.clone()),
             code_challenge: Some(pair.code_challenge),
             prompt: Some("consent".into()),
             max_age: None,
@@ -118,6 +183,22 @@ pub async fn start(
         },
     )
     .await?;
+    let value = TestFlow {
+        binding: Some(DiagnosticBinding {
+            request_id: request.id,
+            expires_at: time::OffsetDateTime::now_utc().unix_timestamp() + 600,
+            client_version: c.token_version,
+            access_version: access.token_version,
+            workspace,
+        }),
+        user_id: session.user_id,
+        session_id: session.id,
+        app_id,
+        client_id: c.id,
+        verifier: pair.code_verifier,
+        nonce,
+        code: None,
+    };
     state
         .cache
         .set(
@@ -140,7 +221,7 @@ pub async fn finish(
     ticket: &str,
     secret: Option<String>,
     source: &str,
-) -> Result<(), ManagementError> {
+) -> Result<DiagnosticWorkspace, ManagementError> {
     let c = client(state, app_id, client_id).await?;
     let value = flow(state, ticket, session, app_id).await?;
     if value.client_id != c.id {
@@ -150,17 +231,20 @@ pub async fn finish(
         crate::cache::key::integration_test.key(&pero_utils::crypto::sha256_hex(ticket))?;
     // A successful exchange consumes the authorization code even if later checks fail.
     // Consume the diagnostic state before exchanging, preventing accidental code replay.
-    if state.cache.take(ticket_key.clone()).await?.is_none() {
-        return Err(ManagementError::Invalid("integration_test_expired"));
+    if value.code.is_none() {
+        return Err(EXPIRED);
     }
-    let code = value
-        .code
-        .clone()
-        .ok_or(ManagementError::Invalid("integration_test_expired"))?;
+    let value = state
+        .cache
+        .take(ticket_key.clone())
+        .await?
+        .filter(|v| v.current(session) && v.client_id == c.id && v.app_id == app_id)
+        .ok_or(EXPIRED)?;
+    let workspace = value.binding.as_ref().ok_or(EXPIRED)?.workspace;
     let request = TokenRequest {
         device_code: None,
         grant_type: "authorization_code".into(),
-        code: Some(code.clone()),
+        code: value.code.clone(),
         redirect_uri: Some(callback_uri(state)),
         code_verifier: Some(value.verifier.clone()),
         refresh_token: None,
@@ -172,12 +256,16 @@ pub async fn finish(
             secret
         },
     };
-    let token = match TokenService::new(state).token(&request, source).await {
-        Ok(token) => token,
+    match TokenService::new(state)
+        .diagnose(&request, source, &value)
+        .await
+    {
+        Ok(true) => Ok(workspace),
+        Ok(false) => Err(ManagementError::Invalid("integration_token_invalid")),
         Err(TokenEndpointError::Unauthorized) => {
             // Client authentication failed before any authorization code was used.
             state.cache.set(ticket_key, &value).await?;
-            return Err(ManagementError::Invalid("integration_invalid_secret"));
+            Err(ManagementError::Invalid("integration_invalid_secret"))
         }
         Err(TokenEndpointError::OAuth { code, .. }) => {
             if matches!(
@@ -189,54 +277,64 @@ pub async fn finish(
                     "Diagnostic token exchange unavailable; start a new test".into(),
                 )));
             }
-            return Err(ManagementError::Validation(code.as_str().into()));
+            if matches!(
+                code,
+                pero_error::protocol::oauth::OAuth2ErrorCode::InvalidGrant
+            ) {
+                Err(EXPIRED)
+            } else {
+                Err(ManagementError::Validation(code.as_str().into()))
+            }
         }
-    };
-    // Retire only the diagnostic refresh token, never the application's other grants.
-    if let Some(refresh) = &token.refresh_token {
-        refresh_tokens::Entity::update_many()
-            .set(refresh_tokens::ActiveModel {
-                revoked_at: Set(Some(time::OffsetDateTime::now_utc())),
-                revoke_reason: Set(Some("integration_test".into())),
-                ..Default::default()
-            })
-            .filter(refresh_tokens::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(refresh)))
-            .exec(&state.db)
-            .await?;
     }
-    let id_token = token
-        .id_token
-        .as_deref()
-        .ok_or(ManagementError::Invalid("integration_token_invalid"))?;
-    let kid = pero_utils::oauth::jwt::decode_jwt_kid(id_token)
-        .map_err(|_| ManagementError::Invalid("integration_token_invalid"))?;
-    let key = crate::db::helper::signing_key::verification_public_key(&state.db, &kid)
-        .await?
-        .ok_or(ManagementError::Invalid("integration_token_invalid"))?;
-    let claims = pero_utils::oauth::jwt::verify_id_token(
+}
+
+pub(crate) async fn verify(
+    db: &sea_orm::DatabaseTransaction,
+    state: &AppState,
+    client: &oauth_clients::Model,
+    value: &TestFlow,
+    token: &pero_api_axum::oauth::TokenSuccessBody,
+    code: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    let (Some(binding), Some(id_token)) = (&value.binding, token.id_token.as_deref()) else {
+        return Ok(false);
+    };
+    let Ok(kid) = pero_utils::oauth::jwt::decode_jwt_kid(id_token) else {
+        return Ok(false);
+    };
+    let Some(key) = crate::db::helper::signing_key::verification_public_key(db, &kid).await? else {
+        return Ok(false);
+    };
+    let Ok(claims) = pero_utils::oauth::jwt::verify_id_token(
         id_token,
         &state.config.oidc.issuer,
-        &c.identifier,
+        &client.identifier,
         &key,
-    )
-    .map_err(|_| ManagementError::Invalid("integration_token_invalid"))?;
-    let access = crate::service::token_status::active_access(state, &token.access_token)
-        .await?
-        .ok_or(ManagementError::Invalid("integration_token_invalid"))?;
-    if claims.nonce.as_deref() != Some(value.nonce.as_str())
-        || claims.sub != session.user_id.to_string()
-        || claims.sid != access.claims.sid
-        || access.client.id != c.id
-        || access.user.id != session.user_id
-        || access.sso_session_id != session.id
-        || claims.at_hash.as_deref()
-            != Some(pero_utils::oauth::jwt::oidc_hash(&token.access_token).as_str())
-        || claims.c_hash.as_deref() != Some(pero_utils::oauth::jwt::oidc_hash(&code).as_str())
-    {
-        return Err(ManagementError::Invalid("integration_token_invalid"));
-    }
-
-    Ok(())
+    ) else {
+        return Ok(false);
+    };
+    let Some(access) =
+        super::token_status::active_access_in(db, &state.config, &token.access_token).await?
+    else {
+        return Ok(false);
+    };
+    let expected = binding.workspace.id().map(|id| id.to_string());
+    Ok(claims.tenant_id == expected
+        && access.claims.tenant_id == expected
+        && binding.workspace == DiagnosticWorkspace::from_context(access.tenant.as_ref())
+        && binding.client_version == access.claims.client_version
+        && binding.access_version == access.claims.access_version
+        && claims.nonce.as_deref() == Some(value.nonce.as_str())
+        && claims.sub == value.user_id.to_string()
+        && claims.sid == access.claims.sid
+        && access.client.id == value.client_id
+        && access.client.app_id == value.app_id
+        && access.user.id == value.user_id
+        && access.sso_session_id == value.session_id
+        && claims.at_hash.as_deref()
+            == Some(pero_utils::oauth::jwt::oidc_hash(&token.access_token).as_str())
+        && claims.c_hash.as_deref() == Some(pero_utils::oauth::jwt::oidc_hash(code).as_str()))
 }
 pub async fn complete_callback(
     state: &AppState,
@@ -250,7 +348,7 @@ pub async fn complete_callback(
         .cache
         .get(key.clone())
         .await?
-        .filter(|v| v.session_id == session.id && v.user_id == session.user_id && v.code.is_none())
+        .filter(|v| v.current(session) && v.code.is_none())
         .ok_or(ManagementError::Invalid("integration_test_expired"))?;
     let mut value = state
         .cache
@@ -258,8 +356,8 @@ pub async fn complete_callback(
         .await?
         .ok_or(ManagementError::Invalid("integration_test_expired"))?;
     // The preceding ownership check must also hold for the value actually consumed.
-    if value.session_id != session.id || value.user_id != session.user_id {
-        return Err(ManagementError::Invalid("unauthorized"));
+    if !value.current(session) || value.code.is_some() {
+        return Err(EXPIRED);
     }
     let mut url = format!(
         "/dashboard/apps/{}/integration?client={}",
@@ -300,11 +398,15 @@ pub async fn authorization_request(
     session: &SsoSession,
     id: Uuid,
 ) -> Result<authorization_requests::Model, ManagementError> {
-    authorization_requests::Entity::find_by_id(id)
+    let request = authorization_requests::Entity::find_by_id(id)
         .filter(authorization_requests::Column::DiagnosticSessionId.eq(session.id))
         .filter(authorization_requests::Column::CompletedAt.is_null())
         .filter(authorization_requests::Column::ExpiresAt.gt(time::OffsetDateTime::now_utc()))
         .one(&state.db)
         .await?
-        .ok_or(ManagementError::Invalid("integration_test_expired"))
+        .ok_or(EXPIRED)?;
+    request_binding(&state.cache, session, &request)
+        .await?
+        .ok_or(EXPIRED)?;
+    Ok(request)
 }

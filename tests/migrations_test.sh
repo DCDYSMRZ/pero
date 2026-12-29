@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 : "${PERO_TEST_DATABASE_URL:?Dedicated test database required}"
-[[ "$PERO_TEST_DATABASE_URL" == *127.0.0.1*"/pero_security_test" ]] || exit 1
+python3 - <<'PY'
+import os
+from urllib.parse import urlsplit
+
+db = urlsplit(os.environ['PERO_TEST_DATABASE_URL'])
+if (db.scheme not in {'postgres', 'postgresql'} or db.hostname != '127.0.0.1'
+        or db.path != '/pero_security_test' or db.query or db.fragment):
+    raise SystemExit('Dedicated local test database required')
+PY
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCHEMA="migration_check_$$"
 export DATABASE_URL="$PERO_TEST_DATABASE_URL"
@@ -9,12 +17,11 @@ export PGOPTIONS="-csearch_path=$SCHEMA,public"
 cleanup() {
   psql "$PERO_TEST_DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS $SCHEMA CASCADE" >/dev/null
 }
-trap cleanup EXIT
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "CREATE SCHEMA $SCHEMA" >/dev/null
+trap cleanup EXIT
 cargo build --quiet --locked --manifest-path "$ROOT/Cargo.toml" -p user-center --bin migrate
 # SQLx uses URI options rather than libpq's PGOPTIONS.
-if [[ "$DATABASE_URL" == *\?* ]]; then separator='&'; else separator='?'; fi
-export DATABASE_URL="${DATABASE_URL}${separator}options=-csearch_path%3D${SCHEMA},public"
+export DATABASE_URL="${DATABASE_URL}?options=-csearch_path%3D${SCHEMA},public"
 RUNNER="$ROOT/target/debug/migrate"
 "$RUNNER" >/dev/null &
 first=$!
@@ -36,6 +43,11 @@ check_schema_drift 'ALTER TABLE device_authorizations RENAME COLUMN next_poll_at
 check_schema_drift 'ALTER INDEX ix_device_expiry RENAME TO missing' 'ALTER INDEX missing RENAME TO ix_device_expiry'
 check_schema_drift 'ALTER TABLE apps DISABLE TRIGGER invalidate_device_requests' \
                    'ALTER TABLE apps ENABLE TRIGGER invalidate_device_requests'
+check_schema_drift 'ALTER TABLE tenant_app_epochs RENAME COLUMN epoch TO missing' \
+                   'ALTER TABLE tenant_app_epochs RENAME COLUMN missing TO epoch'
+check_schema_drift 'ALTER INDEX ux_resync_running RENAME TO missing' 'ALTER INDEX missing RENAME TO ux_resync_running'
+check_schema_drift 'ALTER TABLE oauth_clients DISABLE TRIGGER invalidate_account_resync' \
+                   'ALTER TABLE oauth_clients ENABLE TRIGGER invalidate_account_resync'
 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "UPDATE schema_migrations SET checksum='tampered'" >/dev/null
 if "$RUNNER" >/dev/null 2>&1; then echo 'Checksum mismatch accepted' >&2; exit 1; fi
 # Recreate a pristine baseline, then verify unknown versions and schema drift are rejected.

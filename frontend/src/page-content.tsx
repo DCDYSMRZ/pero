@@ -53,7 +53,7 @@ export function PageContent({
     case "UserSecurityView":
       return <UserSecurity data={data} {...actions} />;
     case "IntegrationView":
-      return <Integration data={data} {...actions} />;
+      return <Integration key={data.selected_client} data={data} {...actions} />;
     case "EnrollmentView":
       return <Enrollment data={data} mutate={mutate} />;
     case "EnrollmentAdminView":

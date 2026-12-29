@@ -267,6 +267,8 @@ export interface ViewDataMap {
     app: AppSummary;
     clients: ClientSummary[];
     selected_client: string | null;
+    diagnostic_tenants?: ViewDataMap["TenantChoiceView"]["choices"];
+    test_tenant_id?: string | null;
     issuer: string;
     callback_uri: string;
     checks: { code: string; passed: boolean }[];
@@ -363,6 +365,7 @@ export interface ViewDataMap {
       updated_at: string;
     }
   > & {
+    delivery_governance?: boolean;
     logout_rows: ClientDelivery[];
     sync_rows: (ClientDelivery & {
       user_id: string;
@@ -543,6 +546,7 @@ export interface ViewDataMap {
     };
   };
   ConsentView: CsrfPage & {
+    diagnostic?: boolean;
     app_name: string;
     first_login?: boolean;
     session_takeover: boolean;
@@ -666,6 +670,7 @@ export interface ViewDataMap {
     tenant: TenantAdminRow;
     members: TenantAdminMembers;
     apps: TenantAdminApp[];
+    admission_impact?: { app_id: string; clients: number; sessions: number }[];
   };
   TenantListView: AccountPage & {
     tenants: TenantSummary[];

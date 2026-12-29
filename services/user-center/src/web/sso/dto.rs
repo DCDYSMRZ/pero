@@ -82,6 +82,7 @@ pub struct ResetPasswordForm {
 /// 授权确认页模板
 #[derive(Debug, serde::Serialize)]
 pub struct ConsentView {
+    pub diagnostic: bool,
     pub app_name: String,
     pub first_login: bool,
     pub session_takeover: bool,

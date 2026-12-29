@@ -1,74 +1,82 @@
 #!/usr/bin/env python3
-"""Deploy the built Docker image and Compose files to ECS over SSH."""
+"""Stream one verified build to the locked release manager, or operate on its snapshots."""
 
+import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
 
-
-ARCHIVE = "pero-user-center-linux-amd64.tar.gz"
-REMOTE_DEPLOY = """set -eu
-cd -- "$1"
-incoming=$(mktemp -d .pero-incoming.XXXXXXXXXX)
-trap 'rm -rf -- "$incoming"' EXIT
-tar -xf - -C "$incoming"
-(cd -- "$incoming" && sha256sum -c --strict "$2.sha256")
-docker image load -i "$incoming/$2"
-mv -f -- "$incoming/pero/compose.yaml" compose.yaml
-mv -f -- "$incoming/pero-image.env" .env
-unset PERO_IMAGE_TAG
-docker compose --env-file .env -f compose.yaml up -d --no-build --wait --wait-timeout 120 pero
-"""
+ARCHIVE = 'pero-user-center-linux-amd64.tar.gz'
+HERE = Path(__file__).resolve().parent
 
 
-def deploy(release):
-    host = os.environ["PERO_SSH_HOST"]
-    user = os.environ["PERO_SSH_USER"]
-    directory = os.environ["PERO_DEPLOY_DIR"]
-    key = os.environ.pop("PERO_SSH_PRIVATE_KEY")
-    known_hosts = os.environ.pop("PERO_SSH_KNOWN_HOSTS")
-    if not all((host, user, key, known_hosts)):
-        raise ValueError("Set the production SSH host, user, private key, and known hosts.")
-    if not directory.startswith("/") or directory == "/":
-        raise ValueError("PERO_DEPLOY_DIR must be an absolute path to the Compose directory.")
+def package(release):
+    paths = (ARCHIVE, 'pero-image.env', 'pero/compose.yaml')
+    archive = release / ARCHIVE
+    checksums = (release / (ARCHIVE + '.sha256')).read_text().splitlines()
+    if len(checksums) != len(paths):
+        raise ValueError
+    for name, line in zip(paths, checksums):
+        if not re.fullmatch(r'[0-9a-f]{64}  ' + re.escape(name), line):
+            raise ValueError
+    env, compose = [(release / p).read_bytes() for p in paths[1:]]
+    for data, line in zip((env, compose), checksums[1:]):
+        if hashlib.sha256(data).hexdigest() != line[:64]:
+            raise ValueError
+    if not re.fullmatch(rb'PERO_IMAGE_TAG=git-[0-9a-f]{12,40}\n', env):
+        raise ValueError
+    if compose != (HERE.parent / 'deploy/pero/compose.yaml').read_bytes():
+        raise ValueError
+    if not archive.is_file() or archive.is_symlink():
+        raise ValueError
+    return {'env': env.decode(), 'compose': compose.decode(), 'sha256': checksums[0][:64]}
 
-    remote_command = shlex.join(["sh", "-c", REMOTE_DEPLOY, "pero-deploy", directory, ARCHIVE])
+
+def deploy(action, release):
+    host = os.environ['PERO_SSH_HOST']
+    user = os.environ['PERO_SSH_USER']
+    directory = os.environ['PERO_DEPLOY_DIR']
+    key = os.environ.pop('PERO_SSH_PRIVATE_KEY')
+    known_hosts = os.environ.pop('PERO_SSH_KNOWN_HOSTS')
+    if not all((host, user, key, known_hosts)) or not directory.startswith('/'):
+        raise ValueError
+    payload = package(release) if release else {}
+    remote = shlex.join(['python3', '-I', '-c', (HERE / 'release-manager.py').read_text(),
+                         directory, action, json.dumps(payload)])
     with tempfile.TemporaryDirectory() as temporary:
-        ssh_dir = Path(temporary)
-        key_file = ssh_dir / "key"
-        key_file.write_text(key.rstrip("\n") + "\n")
-        known_hosts_file = ssh_dir / "known_hosts"
-        known_hosts_file.write_text(known_hosts.rstrip("\n") + "\n")
+        key_file = Path(temporary) / 'key'
+        key_file.write_text(key.rstrip('\n') + '\n')
+        known_hosts_file = Path(temporary) / 'known_hosts'
+        known_hosts_file.write_text(known_hosts.rstrip('\n') + '\n')
         ssh = [
-            "ssh", "-T", "-F", "/dev/null", "-l", user,
-            "-p", os.environ.get("PERO_SSH_PORT") or "22", "-i", str(key_file),
-            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts_file}",
-            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-            "--", host, remote_command,
+            'ssh', '-T', '-F', '/dev/null', '-l', user,
+            '-p', os.environ.get('PERO_SSH_PORT') or '22', '-i', str(key_file),
+            '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+            '-o', 'StrictHostKeyChecking=yes', '-o', f'UserKnownHostsFile={known_hosts_file}',
+            '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'ConnectTimeout=15',
+            '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+            '--', host, remote,
         ]
-        with subprocess.Popen(ssh, stdin=subprocess.PIPE) as session:
-            with session.stdin:
-                subprocess.run(
-                    [
-                        "tar", "-cf", "-", "-C", release, ARCHIVE, f"{ARCHIVE}.sha256",
-                        "pero-image.env", "pero/compose.yaml",
-                    ],
-                    stdout=session.stdin,
-                    check=True,
-                )
-            status = session.wait()
-            if status:
-                raise ValueError(f"Remote deployment failed (SSH exit status {status}).")
+        with (release / ARCHIVE if release else Path(os.devnull)).open('rb') as stream:
+            subprocess.run(ssh, stdin=stream, timeout=635, check=True, stderr=subprocess.DEVNULL)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument('release', type=Path, nargs='?')
+    for mode in ('check', 'rollback', 'resume'):
+        group.add_argument('--' + mode, action='store_const', dest='action', const=mode)
+    args = parser.parse_args()
     try:
-        deploy(sys.argv[1])
-    except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(str(error))
+        deploy(args.action or 'deploy', args.release)
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        sys.exit('Release failed: check package, verified SSH settings and remote phase. '
+                 'Run --check before recovery; see deploy/pero/README.md.')

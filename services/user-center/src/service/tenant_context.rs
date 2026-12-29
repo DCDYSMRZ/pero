@@ -113,7 +113,9 @@ async fn context<C: ConnectionTrait>(
         DbBackend::Postgres,
         format!(
             "SELECT t.id AS tenant_id,t.kind AS tenant_kind,m.role AS membership_role,
-                        t.auth_version AS tenant_version,m.auth_version AS tenant_member_version,
+                        pero_tenant_version(t.auth_version, (SELECT epoch FROM tenant_app_epochs
+                            WHERE tenant_id=t.id AND app_id=a.id)) AS tenant_version,
+                        m.auth_version AS tenant_member_version,
                         CASE WHEN t.kind='organization' AND a.organization_auto_access AND ua.organization_activated
                              THEN NULL ELSE ua.explicit_until END AS access_until
                  {TENANT_ADMISSION} AND ($3 OR ({ACTIVE_ACCESS})) AND t.id=$4"

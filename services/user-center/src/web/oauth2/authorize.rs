@@ -729,6 +729,12 @@ async fn resolve_authorization_inner(
         }
     }
     {
+        // A shared cookie would let a second tab replace this request before
+        // the first consent page loads. The selector alone grants no access.
+        if auth_request.diagnostic_session_id.is_some() {
+            let url = format!("/sso/consent?diagnostic={}", auth_request.id);
+            return Ok((jar.clone(), Redirect::to(&url).into_response()));
+        }
         let cookies = state.cookie_factory();
         let req_cookie_name = cookies.auth_req_cookie_name();
         let first = if let Some(policy) = public_policy {

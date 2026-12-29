@@ -493,7 +493,12 @@ export function Auth({
             })}
           </Alert>
         )}
-        {data.session_takeover && (
+        {data.diagnostic && (
+          <Alert severity="info" sx={{ mb: 2 }}>
+            {t("这是接入诊断，不会修改业务授权或退出其他设备。")}
+          </Alert>
+        )}
+        {!data.diagnostic && data.session_takeover && (
           <Typography color="warning.main" sx={{ mb: 2 }}>
             {t(
               "需要确认应用登录。继续后可能退出此应用的其他设备，不影响其他应用。",
@@ -511,11 +516,13 @@ export function Auth({
           fullWidthSubmit
           fields={[]}
           label={
-            data.session_takeover
-              ? t("确认并继续登录")
-              : data.first_login
-                ? t("开通并同意")
-                : t("允许访问")
+            data.diagnostic
+              ? t("允许本次诊断")
+              : data.session_takeover
+                ? t("确认并继续登录")
+                : data.first_login
+                  ? t("开通并同意")
+                  : t("允许访问")
           }
           disabled={actionBusy}
           onBusyChange={(busy) => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test config packaging and release scripts without real Docker or storage access."""
 
+import fcntl
 import gzip
 import hashlib
 import importlib.util
@@ -222,6 +223,8 @@ class LocalImageBuildTest(unittest.TestCase):
         self.root = Path(self.temporary.name)
         (self.root / "scripts").mkdir()
         (self.root / "bin").mkdir()
+        (self.root / "deploy/pero").mkdir(parents=True)
+        shutil.copy2(ROOT / "deploy/pero/compose.yaml", self.root / "deploy/pero")
         shutil.copy2(
             ROOT / "scripts/build-docker-image.sh",
             self.root / "scripts/build-docker-image.sh",
@@ -302,8 +305,9 @@ elif args[:2]==['image','save']:
             gzip.decompress(self.archive.read_bytes()), b"fixture docker save archive"
         )
         self.assertEqual(
-            Path(str(self.archive) + ".sha256").read_text().split(),
-            [hashlib.sha256(self.archive.read_bytes()).hexdigest(), self.archive.name],
+            Path(str(self.archive) + ".sha256").read_text().splitlines(),
+            [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(self.archive.parent)}"
+             for path in [self.archive, self.image_env, self.root / "deploy/pero/compose.yaml"]],
         )
         self.assertEqual(list((self.root / "deploy").glob(".pero-image.*")), [])
 
@@ -350,74 +354,226 @@ elif args[:2]==['image','save']:
 
 
 class ProductionDeployTest(unittest.TestCase):
-    def test_ssh_loads_image_and_starts_compose(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            runtime = root / "pero's runtime"
-            release = root / "deploy"
-            bin_dir = root / "bin"
-            for directory in (runtime / "config", release / "pero", bin_dir):
-                directory.mkdir(parents=True)
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.runtime = self.root / "pero's runtime"
+        self.release = self.root / 'deploy'
+        for path in ('config', 'logs'):
+            (self.runtime / path).mkdir(parents=True)
+        (self.release / 'pero').mkdir(parents=True)
+        self.compose = ROOT / 'deploy/pero/compose.yaml'
+        shutil.copy2(self.compose, self.runtime)
+        shutil.copy2(self.compose, self.release / 'pero')
+        self.config = self.runtime / 'config/production.toml'
+        self.config.write_text('private-config-sentinel')
+        (self.runtime / 'config/default.toml').write_text('# defaults')
+        self.log = self.runtime / 'logs/old.log'
+        self.log.write_text('previous logs')
+        self.backup = self.runtime / '.pero-backup-ref'
+        self.backup.write_text('private-backup-sentinel')
+        self.backup.chmod(0o600)
+        self.env_file = self.runtime / '.env'
+        self.env_file.write_text('PERO_IMAGE_TAG=git-000000000000\n')
+        self.engine = self.root / 'engine.json'
+        self.calls = self.root / 'calls'
+        self.history = [['001_init.sql', 'a'*64], ['002_base.sql', 'b'*64]]
+        legacy = 'sha256:' + '0'*64
+        self.engine.write_text(json.dumps({
+            'images': {'pero-user-center:git-000000000000': legacy},
+            'compiled': {legacy: self.history}, 'db': self.history,
+            'running': legacy, 'status': 'running',
+        }))
+        self.journal = self.runtime / '.pero-release/state.json'
+        self.archive = self.release / 'pero-user-center-linux-amd64.tar.gz'
+        self.package('1')
+        for command in ('ssh', 'docker', 'curl'):
+            exe = self.root / command
+            exe.write_text(f'#!{sys.executable}\n' + (ROOT / 'tests/release_fixture.py').read_text())
+            exe.chmod(0o700)
 
-            (runtime / "compose.yaml").write_text("# previous Compose\n")
-            (runtime / ".env").write_text("PERO_IMAGE_TAG=git-0123456789ab\n")
-            config = runtime / "config/production.toml"
-            config.write_text("# existing production config\n")
-            compose = ROOT / "deploy/pero/compose.yaml"
-            shutil.copy2(compose, release / "pero/compose.yaml")
-            image_env = "PERO_IMAGE_TAG=git-abcdef123456\n"
-            (release / "pero-image.env").write_text(image_env)
-            archive = release / "pero-user-center-linux-amd64.tar.gz"
-            archive.write_bytes(b"fixture image")
-            archive.with_suffix(".gz.sha256").write_text(
-                f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n"
-            )
+    def package(self, digit, history=None, tag=None):
+        tag = 'git-' + (tag or digit)*12
+        self.archive.write_text(json.dumps({
+            'tag': 'pero-user-center:' + tag, 'id': 'sha256:' + digit*64,
+            'compiled': history or self.history,
+        }))
+        env = self.release / 'pero-image.env'
+        env.write_text(f'PERO_IMAGE_TAG={tag}\n')
+        Path(str(self.archive) + '.sha256').write_text(''.join(
+            f'{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.relative_to(self.release)}\n'
+            for file in (self.archive, env, self.release / 'pero/compose.yaml')
+        ))
 
-            ssh = bin_dir / "ssh"
-            ssh.write_text(
-                f"#!{sys.executable}\n"
-                "import os, sys\n"
-                "os.execv('/bin/sh', ['sh', '-c', sys.argv[-1]])\n"
-            )
-            docker = bin_dir / "docker"
-            docker.write_text(
-                "#!/bin/sh\n"
-                "set -eu\n"
-                'if [ "$1" = image ]; then test -s "$4"; fi\n'
-                'printf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\n'
-            )
-            for executable in (ssh, docker):
-                executable.chmod(0o755)
-            calls = root / "docker.log"
-            result = subprocess.run(
-                [sys.executable, str(ROOT / "scripts/deploy-docker-over-ssh.py"), str(release)],
-                env={
-                    **os.environ,
-                    "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-                    "FAKE_DOCKER_LOG": str(calls),
-                    "PERO_SSH_HOST": "fixture",
-                    "PERO_SSH_USER": "fixture",
-                    "PERO_SSH_PRIVATE_KEY": "fixture",
-                    "PERO_SSH_KNOWN_HOSTS": "fixture",
-                    "PERO_DEPLOY_DIR": str(runtime),
-                },
-                text=True,
-                capture_output=True,
-                timeout=15,
-            )
+    def invoke(self, action=None, fault='', success=True):
+        self.calls.write_text('')
+        result = subprocess.run(
+            [sys.executable, ROOT / 'scripts/deploy-docker-over-ssh.py', action or self.release],
+            env={**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH'],
+                 'FAKE_ROOT': str(self.root), 'FAULT': fault, 'PERO_SSH_HOST': 'fixture',
+                 'PERO_SSH_USER': 'fixture', 'PERO_SSH_PRIVATE_KEY': 'private-key-sentinel',
+                 'PERO_SSH_KNOWN_HOSTS': 'fixture', 'PERO_DEPLOY_DIR': str(self.runtime)},
+            capture_output=True, text=True, timeout=25,
+        )
+        self.assertNotIn('sentinel', result.stderr + result.stdout)
+        if os.environ.get('PERO_DRILL_TIMINGS') == '1':
+            print(action or 'deploy', fault or 'normal', result.stdout, sep='\n')
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.assertEqual(self.log.read_text(), 'previous logs')
+        self.assertFalse(list(self.runtime.glob('.pero-incoming.*')))
+        return self.calls.read_text()
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((runtime / ".env").read_text(), image_env)
-            self.assertEqual((runtime / "compose.yaml").read_bytes(), compose.read_bytes())
-            self.assertEqual(config.read_text(), "# existing production config\n")
-            image_load, compose_up = calls.read_text().splitlines()
-            self.assertTrue(image_load.startswith("image load -i .pero-incoming."))
-            self.assertEqual(
-                compose_up,
-                "compose --env-file .env -f compose.yaml up -d --no-build "
-                "--wait --wait-timeout 120 pero",
-            )
-            self.assertEqual(list(runtime.glob(".pero-incoming.*")), [])
+    def state(self):
+        return json.loads(self.journal.read_text())
+
+    def test_release_and_legacy_rollback_refusal(self):
+        calls = self.invoke()
+        self.assertIn('image load', calls)
+        self.assertIn('--no-build', calls)
+        self.assertIn('/.well-known/openid-configuration', calls)
+        self.assertIn('/api/oauth2/jwks', calls)
+        self.assertIn('/sso/login', calls)
+        self.assertEqual(self.config.read_text(), 'private-config-sentinel')
+        self.assertEqual(self.env_file.read_bytes(), (self.release / 'pero-image.env').read_bytes())
+        self.assertEqual((self.runtime / 'compose.yaml').read_bytes(), self.compose.read_bytes())
+        self.assertEqual(self.journal.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.journal.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.state()['previous']['image'], 'sha256:' + '0'*64)
+        self.assertNotIn(' up ', self.invoke('--rollback', success=False))
+        self.assertNotIn(' up ', self.invoke('--check'))
+
+    def test_corruption_and_mutex_before_switch(self):
+        for path in (self.archive, self.release / 'pero-image.env', self.release / 'pero/compose.yaml'):
+            old = path.read_bytes()
+            path.write_bytes(old + b'corrupt')
+            self.assertNotIn('image load', self.invoke(success=False))
+            path.write_bytes(old)
+        with (self.runtime / '.pero-lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotIn('image load', self.invoke(success=False))
+        self.assertFalse(self.journal.exists())
+
+    def test_preflight_leaves_running_service_untouched(self):
+        self.invoke()
+        original = self.journal.read_bytes()
+        self.package('2', self.history + [['003_upgrade.sql', 'c'*64]])
+        for fault in ('bad-config', 'compose', 'platform', ''):
+            if not fault:
+                self.backup.unlink()
+            calls = self.invoke(fault=fault, success=False)
+            self.assertNotIn('docker stop', calls)
+            self.assertNotIn(' up ', calls)
+            self.assertEqual(self.journal.read_bytes(), original)
+
+    def test_compatible_rollback_after_failed_candidate_and_reused_tag(self):
+        self.invoke()
+        self.package('2')
+        self.invoke()
+        self.package('3', tag='2')
+        self.invoke(fault='startup', success=False)
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '2'*64)
+        self.invoke('--rollback')
+        self.assertEqual(json.loads(self.engine.read_text())['running'], 'sha256:' + '2'*64)
+        self.assertEqual(self.state()['previous']['image'], 'sha256:' + '1'*64)
+        self.invoke('--rollback')
+        self.assertEqual(json.loads(self.engine.read_text())['running'], 'sha256:' + '1'*64)
+        self.assertLessEqual(len([k for k in json.loads(self.engine.read_text())['images'] if k.startswith('pero-release:')]), 2)
+
+    def test_same_image_new_tag_preserves_previous_pair_across_retry(self):
+        self.invoke()
+        first = self.env_file.read_bytes()
+        self.package('1', tag='2')
+        self.invoke()
+        self.invoke()
+        self.invoke('--rollback')
+        self.assertEqual(self.env_file.read_bytes(), first)
+        self.assertEqual(self.state()['previous']['env'], 'PERO_IMAGE_TAG=git-222222222222\n')
+
+    def test_config_change_does_not_authorize_rollback_with_drift(self):
+        self.invoke()
+        self.package('2')
+        self.invoke()
+        self.config.write_text('updated-private-config-sentinel')
+        self.invoke()
+        self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+        self.config.write_text('private-config-sentinel')
+        self.invoke('--rollback')
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '2'*64)
+
+    def test_interrupted_forward_fix_keeps_running_source_pin_until_switch(self):
+        self.invoke()
+        self.package('2')
+        self.invoke(fault='startup', success=False)
+        self.package('3', tag='2')
+        self.invoke(fault='restart', success=False)
+        self.invoke('--resume')
+        engine = json.loads(self.engine.read_text())
+        self.assertEqual(engine['running'], 'sha256:' + '3'*64)
+        self.assertNotIn('pero-release:' + '2'*64, engine['images'])
+
+    def test_interrupted_pair_and_rollback_business_failure(self):
+        self.invoke()
+        self.package('2')
+        calls = self.invoke(fault='interrupt-pair', success=False)
+        self.assertNotIn(' up ', calls)
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '1'*64)
+        self.assertEqual(self.state()['pending']['image'], 'sha256:' + '2'*64)
+        self.assertTrue(self.env_file.is_dir())
+        self.env_file.rmdir()
+        self.invoke('--check', success=False)
+        self.invoke('--resume')
+        self.assertEqual(self.env_file.read_bytes(), (self.release / 'pero-image.env').read_bytes())
+        self.invoke('--rollback', fault='jwks', success=False)
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '2'*64)
+        self.invoke('--resume')
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '1'*64)
+
+    def test_backup_survives_interrupted_forward_fix_and_redeploy(self):
+        self.invoke()
+        upgraded = self.history + [['003_upgrade.sql', 'c'*64]]
+        self.package('2', upgraded)
+        self.invoke(fault='login', success=False)
+        self.backup.unlink()
+        self.package('3', upgraded)
+        self.invoke(fault='startup', success=False)
+        self.assertEqual(self.state()['pending']['backup'], 'private-backup-sentinel')
+        self.invoke('--resume')
+        self.invoke()
+        self.assertEqual(self.state()['current']['backup'], 'private-backup-sentinel')
+        self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+
+    def test_unknown_and_newer_history_fail_closed(self):
+        self.invoke()
+        self.package('2', self.history + [['003_upgrade.sql', 'c'*64]])
+        self.invoke(fault='login', success=False)
+        self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+        self.invoke('--resume')
+        for db in ([], [['001_init.sql', 'f'*64]], self.history + [['099_unknown.sql', 'd'*64]]):
+            state = json.loads(self.engine.read_text())
+            state['db'] = db
+            self.engine.write_text(json.dumps(state))
+            self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+        state['db'] = self.history
+        self.engine.write_text(json.dumps(state))
+        self.config.write_text('changed')
+        self.assertNotIn('docker stop', self.invoke('--rollback', success=False))
+
+    def test_history_race_and_failed_stop(self):
+        self.invoke()
+        self.package('2')
+        self.invoke()
+        self.assertNotIn(' up ', self.invoke('--rollback', fault='restart', success=False))
+        self.assertNotIn(' up ', self.invoke('--resume', fault='commit-at-stop', success=False))
+
+    def test_business_probes_and_image_mismatch(self):
+        self.invoke()
+        for fault in ('timeout', 'discovery', 'login', 'jwks', 'old-jwks', 'script-mime'):
+            calls = self.invoke('--check', fault=fault, success=False)
+            self.assertLessEqual(calls.count('/ready'), 3)
+        self.package('2')
+        self.invoke(fault='mismatch', success=False)
+        self.assertEqual(self.state()['current']['image'], 'sha256:' + '1'*64)
 
 
 class InitializeTest(unittest.TestCase):

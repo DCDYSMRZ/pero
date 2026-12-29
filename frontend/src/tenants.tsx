@@ -241,6 +241,21 @@ export function Tenants({
 
   if (view === "TenantAdminDetailView") {
     const { tenant, members, apps } = data;
+    const admissionImpact = (app: (typeof apps)[number]) => () => {
+      const impact = data.admission_impact?.find((row) => row.app_id === app.id);
+      const target = { tenant: tenant.name, app: `${app.name} (${app.code})` };
+      if (!impact)
+        return t(
+          "组织「{{tenant}}」· 应用「{{app}}」：当前服务无法确认影响范围，操作可能使该组织所有应用退出登录。建议先升级服务。",
+          target,
+        );
+      return t(
+        app.granted
+          ? "撤销组织「{{tenant}}」对应用「{{app}}」的准入，涉及 {{clients}} 个客户端。将结束该组织在此应用的全部客户端会话（页面加载时为 {{sessions}} 个客户端会话），旧凭据即使重新开通也不能再用。其他应用和空间不受影响。"
+          : "为组织「{{tenant}}」开通应用「{{app}}」，涉及 {{clients}} 个客户端。符合条件的成员可重新授权，不恢复旧凭据。其他应用和空间不受影响。",
+        { ...target, ...impact },
+      );
+    };
     return (
       <>
         <Heading
@@ -373,6 +388,7 @@ export function Tenants({
                                   action: "approve",
                                   request_id: app.request_id,
                                 },
+                                admissionImpact(app),
                               )
                             }
                           >
@@ -407,6 +423,7 @@ export function Tenants({
                           app.granted ? "撤销应用准入" : "开通应用",
                           `/dashboard/tenants/${tenant.id}/apps/${app.id}`,
                           { action: app.granted ? "revoke" : "grant" },
+                          admissionImpact(app),
                         )
                       }
                     >

@@ -30,6 +30,9 @@ SELECT user_id, client_id, scopes, granted_at FROM user_consents LIMIT 0;
 SELECT assisted_recovery_expires_at, assisted_recovery_hash, user_id, secret_enc, pending_secret_enc, setup_session, enabled, setup_expires_at, last_step, recovery_hashes FROM user_mfa LIMIT 0;
 SELECT id, username, email, email_verified_at, phone, phone_verified_at, nickname, avatar_url, status, created_at, updated_at, deleted_at FROM users LIMIT 0;
 SELECT id,client_id,user_id,kind,endpoint,created_at,expires_at,next_attempt_at,attempts,lease_id,leased_until,delivered_at,cancelled_at,expired_at,last_error FROM account_sync_deliveries LIMIT 0;
+SELECT sync_revision FROM oauth_clients LIMIT 0;
+SELECT resync_id FROM account_sync_deliveries LIMIT 0;
+SELECT id,client_id,revision,status,after_user,after_tenant,accounts,memberships,created_at,updated_at,finished_at FROM account_resync_jobs LIMIT 0;
 -- Verify security-sensitive indexes/constraints and durable logout/cancellation hooks.
 DO $$
 DECLARE object_name text;
@@ -39,13 +42,15 @@ BEGIN
         'device_authorizations','revoked_service_tokens','user_passkeys', 'passkey_users', 'inbox_messages', 'user_portal_apps',
         'access_groups', 'access_group_members', 'access_group_apps',
         'admin_app_permissions', 'admin_permissions', 'admin_roles', 'application_access_requests',
+        'account_resync_jobs',
         'account_sync_deliveries', 'apps', 'audit_events', 'authorization_codes', 'authorization_requests',
         'backchannel_logout_deliveries', 'contact_change_requests', 'enrollments', 'identities',
         'identity_provider_keys', 'identity_providers', 'login_events', 'notification_deliveries',
         'notification_outbox', 'oauth_clients', 'app_sessions', 'client_sessions', 'password_reset_tokens',
         'refresh_tokens', 'registration_policies', 'sso_sessions', 'user_app_access',
         'user_consents', 'user_mfa', 'users', 'tenants', 'tenant_members', 'tenant_invitations',
-        'tenant_creation_policies', 'tenant_app_grants', 'tenant_app_history', 'tenant_app_requests'
+        'tenant_creation_policies', 'tenant_app_grants', 'tenant_app_history', 'tenant_app_requests',
+        'tenant_app_epochs'
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace
                        AND relname=object_name AND relkind='r') THEN
@@ -58,13 +63,17 @@ BEGIN
         'ix_device_expiry', 'ix_device_app', 'ix_device_approval', 'ix_device_client', 'ix_device_user', 'ix_device_tenant',
         'ix_revoked_service_tokens_expiry', 'ix_revoked_service_tokens_client', 'ix_passkeys_user', 'ix_portal_opened',
         'ix_inbox_created', 'ix_inbox_due', 'ix_inbox_user', 'ix_inbox_unread', 'ix_inbox_app', 'ix_inbox_tenant',
+        'account_resync_jobs_pkey','ux_resync_running','ix_resync_client','ix_resync_next','ix_resync_finished',
+        'ix_sync_priority','ix_sync_resync_pending','ix_sync_client_history','ix_logout_history',
+        'ix_logout_client_history','ix_sync_undelivered_history','ix_logout_undelivered_history',
         'ix_access_due', 'ix_access_request_expiry', 'ix_access_group_members_user', 'ix_access_group_apps_app',
         'ux_users_email_alive', 'ux_users_phone_alive', 'ux_users_username_alive',
         'ux_sso_sessions_token_hash', 'ux_identity_provider_keys_active_signing', 'ux_identity_providers_local',
         'ux_refresh_tokens_token_hash', 'ux_app_sessions_active', 'ux_client_sessions_active', 'ux_contact_change_nonce',
         'ux_contact_change_one_pending_per_type', 'ux_contact_change_value_pending',
         'ux_password_reset_tokens_hash', 'ux_enrollments_invitation', 'uq_registration_policies_app',
-        'ux_tenant_personal_owner', 'ux_tenant_organization_slug', 'ux_tenant_invitation_pending'
+        'ux_tenant_personal_owner', 'ux_tenant_organization_slug', 'ux_tenant_invitation_pending',
+        'tenant_app_epochs_pkey'
     ] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
                        WHERE c.relnamespace=current_schema()::regnamespace AND c.relname=object_name
@@ -76,9 +85,11 @@ BEGIN
                                       'ck_inbox_subject','ck_inbox_archive_read','ck_portal_preference',
                                       'ck_client_purpose','ck_client_service_inspection','ck_first_login_auto_access','assisted_recovery_pair','ck_previous_client_secret','ck_account_sync_confidential',
                                       'ck_tenant_owner_shape', 'tenants_max_members_check', 'apps_organization_access_check',
+                                      'ck_tenant_app_epoch',
                                       'ck_app_access_scope','ck_direct_access_dates','ck_app_admission_origin', 'apps_max_sessions_check', 'ck_enrollment_contact',
                                       'ck_enrollment_group', 'ck_registration_policies_emergency_stop', 'ck_application_access_request_decision',
                                       'ck_application_access_request_term',
+                                      'ck_resync_status',
                                       'ck_notification_outbox_owner', 'account_sync_deliveries_kind_check'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE connamespace=current_schema()::regnamespace
                        AND conname=object_name AND convalidated AND conenforced) THEN
@@ -90,6 +101,7 @@ BEGIN
                                       'client_backchannel_logout','client_session_backchannel_logout','app_session_revocation',
                                       'tenant_session_revocation','tenant_member_session_revocation','notification_outbox_deleted',
                                       'tenant_invitation_notification_cancelled','user_access_notifications_changed',
+                                      'invalidate_account_resync',
                                       'user_account_sync','membership_account_sync','client_account_sync','app_account_sync',
                                       'tg_pero_personal_tenant','tenant_membership_sync','tenant_status_sync','tenant_member_count_sync',
                                       'aa_tenant_app_history_access','aa_tenant_app_history_member',
@@ -120,6 +132,8 @@ SELECT intent,requested_until,approved_until,request_note,renewal_base FROM appl
 SELECT pero_reconcile_access(user_id,app_id),pero_access_summary(v,false),reminder_id FROM effective_user_app_access v LIMIT 0;
 SELECT id, user_id, app_id, status, decided_by, reason, created_at, updated_at FROM application_access_requests LIMIT 0;
 SELECT tenant_id,app_id FROM tenant_app_grants LIMIT 0;
+SELECT pero_tenant_version(0,epoch),pero_change_tenant_app_grant(tenant_id,app_id,false)
+FROM tenant_app_epochs LIMIT 0;
 SELECT tenant_id FROM authorization_requests LIMIT 0;
 SELECT tenant_id FROM authorization_codes LIMIT 0;
 SELECT tenant_id FROM refresh_tokens LIMIT 0;

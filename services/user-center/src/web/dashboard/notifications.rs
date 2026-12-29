@@ -9,7 +9,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::guard::{AdminContext, AdminPage};
-use crate::{state::app::AppState, web::util};
+use crate::{
+    service::{
+        delivery::{Event, Filter, Queue},
+        resync,
+    },
+    state::app::AppState,
+    web::util,
+};
 
 #[derive(Default, Deserialize)]
 pub struct ListQuery {
@@ -43,37 +50,14 @@ struct Summary {
 struct Count {
     total: i64,
 }
-#[derive(Serialize, FromQueryResult)]
-struct LogoutRow {
-    id: Uuid,
-    identifier: String,
-    attempts: i32,
-    last_error: Option<String>,
-    status: String,
-    can_retry: bool,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: time::OffsetDateTime,
-}
-#[derive(Serialize, FromQueryResult)]
-struct SyncRow {
-    id: Uuid,
-    user_id: Uuid,
-    kind: String,
-    identifier: String,
-    attempts: i32,
-    last_error: Option<String>,
-    status: String,
-    can_retry: bool,
-    #[serde(with = "time::serde::rfc3339")]
-    created_at: time::OffsetDateTime,
-}
 #[derive(Serialize)]
 struct NotificationListView {
     layout: super::dto::DashboardLayout,
     csrf_token: String,
     rows: Vec<DeliveryRow>,
-    logout_rows: Vec<LogoutRow>,
-    sync_rows: Vec<SyncRow>,
+    logout_rows: Vec<Event>,
+    sync_rows: Vec<Event>,
+    delivery_governance: bool,
     page: u64,
     total_pages: u64,
     enabled: bool,
@@ -113,19 +97,16 @@ pub async fn list(
             [query.status.into(),(size as i64).into(),((page-1)*size).into()])).all(&state.db).await?;
         Ok::<_,sea_orm::DbErr>((summary,count.total,rows))
     }.await;
-    let logout_rows = if !super_admin {
-        Vec::new()
-    } else {
-        match LogoutRow::find_by_statement(Statement::from_string(DbBackend::Postgres,
-        "SELECT d.id,c.identifier::text,d.attempts,d.last_error,d.created_at,CASE WHEN d.delivered_at IS NOT NULL THEN 'delivered' WHEN c.backchannel_logout_uri IS DISTINCT FROM d.endpoint THEN 'cancelled' WHEN d.expired_at IS NOT NULL OR d.expires_at<=now() THEN 'expired' WHEN d.attempts>0 THEN 'retrying' ELSE 'queued' END AS status,(d.delivered_at IS NULL AND d.expired_at IS NULL AND d.expires_at>now() AND c.backchannel_logout_uri IS NOT DISTINCT FROM d.endpoint AND (d.leased_until IS NULL OR d.leased_until<=now())) AS can_retry FROM backchannel_logout_deliveries d JOIN oauth_clients c ON c.id=d.client_id ORDER BY d.created_at DESC LIMIT 100".to_owned())).all(&state.db).await { Ok(rows)=>rows,Err(e)=>return util::dependency_error(e) }
-    };
-    let sync_rows = if !super_admin {
-        Vec::new()
-    } else {
-        match SyncRow::find_by_statement(Statement::from_string(DbBackend::Postgres,
-            "SELECT d.id,d.user_id,d.kind,c.identifier::text,d.attempts,d.last_error,d.created_at,CASE WHEN d.delivered_at IS NOT NULL THEN 'delivered' WHEN d.cancelled_at IS NOT NULL OR c.account_sync_uri IS DISTINCT FROM d.endpoint THEN 'cancelled' WHEN d.expired_at IS NOT NULL OR d.expires_at<=now() THEN 'expired' WHEN d.attempts>0 THEN 'retrying' ELSE 'queued' END AS status,(d.delivered_at IS NULL AND d.cancelled_at IS NULL AND d.expired_at IS NULL AND d.expires_at>now() AND c.status='active' AND c.account_sync_uri=d.endpoint AND (d.leased_until IS NULL OR d.leased_until<=now())) AS can_retry FROM account_sync_deliveries d JOIN oauth_clients c ON c.id=d.client_id ORDER BY d.created_at DESC,d.id DESC LIMIT 100".to_owned())).all(&state.db).await {
-            Ok(rows) => rows, Err(error) => return util::dependency_error(error),
+    let (logout_rows, sync_rows) = if super_admin {
+        match tokio::try_join!(
+            Queue::Logout.recent(&state.db),
+            Queue::Sync.recent(&state.db)
+        ) {
+            Ok(rows) => rows,
+            Err(error) => return util::management_response(Err(error)),
         }
+    } else {
+        (Vec::new(), Vec::new())
     };
     match result {
         Ok((summary, total, mut rows)) => {
@@ -140,6 +121,7 @@ pub async fn list(
                     rows,
                     logout_rows,
                     sync_rows,
+                    delivery_governance: super_admin,
                     page,
                     total_pages: (total as u64).div_ceil(size),
                     enabled: (state.config.notification.available("email")
@@ -176,13 +158,11 @@ pub async fn retry_logout(
     if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
         return response;
     }
-    retry_delivery(
-        &state,
-        &admin,
-        id,
-        "UPDATE backchannel_logout_deliveries d SET next_attempt_at=now() FROM oauth_clients c WHERE d.id=$1 AND c.id=d.client_id AND d.delivered_at IS NULL AND d.expired_at IS NULL AND d.expires_at>now() AND c.backchannel_logout_uri=d.endpoint AND (d.leased_until IS NULL OR d.leased_until<=now())",
+    util::management_response(
+        Queue::Logout
+            .retry(&state.db, &admin.actor(&state), id)
+            .await,
     )
-    .await
 }
 
 pub async fn retry_account_sync(
@@ -195,41 +175,69 @@ pub async fn retry_account_sync(
     if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
         return response;
     }
-    retry_delivery(
-        &state,
-        &admin,
-        id,
-        "UPDATE account_sync_deliveries d SET next_attempt_at=now() FROM oauth_clients c WHERE d.id=$1 AND c.id=d.client_id AND d.delivered_at IS NULL AND d.cancelled_at IS NULL AND d.expired_at IS NULL AND d.expires_at>now() AND (d.leased_until IS NULL OR d.leased_until<=now()) AND c.status='active' AND c.account_sync_uri=d.endpoint",
-    )
-    .await
+    util::management_response(Queue::Sync.retry(&state.db, &admin.actor(&state), id).await)
 }
 
-async fn retry_delivery(
-    state: &AppState,
-    admin: &AdminContext,
-    id: Uuid,
-    sql: &'static str,
-) -> Response {
-    use crate::service::{ManagementError, permissions};
-    use sea_orm::{ConnectionTrait, TransactionTrait};
-
-    let result = async {
-        let txn = state.db.begin().await?;
-        permissions::require_super(&txn, &admin.actor(state)).await?;
-        let updated = txn
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql,
-                [id.into()],
-            ))
-            .await?
-            .rows_affected();
-        if updated == 0 {
-            return Err(ManagementError::Invalid("notification_not_retryable"));
-        }
-        txn.commit().await?;
-        Ok(())
+fn json<T: Serialize>(result: Result<T, crate::service::ManagementError>) -> Response {
+    use axum::response::IntoResponse;
+    match result {
+        Ok(value) => axum::Json(value).into_response(),
+        Err(error) => util::management_response(Err(error)),
     }
+}
+
+pub async fn logouts(State(state): State<AppState>, Query(filter): Query<Filter>) -> Response {
+    json(Queue::Logout.page(&state.db, filter).await)
+}
+
+pub async fn syncs(State(state): State<AppState>, Query(filter): Query<Filter>) -> Response {
+    json(Queue::Sync.page(&state.db, filter).await)
+}
+
+#[derive(Deserialize)]
+pub struct PreviewQuery {
+    client: String,
+    #[serde(default)]
+    progress: bool,
+}
+
+pub async fn preview(State(state): State<AppState>, Query(query): Query<PreviewQuery>) -> Response {
+    json(resync::preview(&state.db, query.client, query.progress).await)
+}
+
+#[derive(Deserialize)]
+pub struct ResyncForm {
+    csrf_token: String,
+    request_id: Uuid,
+    revision: i64,
+}
+
+pub async fn resync(
+    admin: AdminContext,
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(client): Path<Uuid>,
+    Form(form): Form<ResyncForm>,
+) -> Response {
+    if let Some(response) = util::verify_csrf_or_json_error(&jar, &form.csrf_token, &state) {
+        return response;
+    }
+    let result = resync::request(
+        &state.db,
+        &admin.actor(&state),
+        client,
+        form.request_id,
+        form.revision,
+    )
     .await;
-    util::management_response(result)
+    let mut response = util::management_response(result);
+    if response.status().is_success() {
+        response
+            .extensions_mut()
+            .insert(super::audit::ResolvedTarget(format!(
+                "/dashboard/clients/{client}/resync/{}",
+                form.request_id
+            )));
+    }
+    response
 }

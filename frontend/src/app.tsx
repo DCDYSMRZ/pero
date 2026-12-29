@@ -240,7 +240,7 @@ export function App() {
       } as ViewEnvelope);
     }
   }
-  const mutate: Actions["mutate"] = async (endpoint, values = {}, after) => {
+  const mutate: Actions["mutate"] = async (endpoint, values = {}, after, isCurrent) => {
     const sourceRoute = activeRoute.current;
     setNotice("");
     setPendingNotice(undefined);
@@ -265,7 +265,7 @@ export function App() {
         },
       );
     } catch (error) {
-      if (activeRoute.current !== sourceRoute) return;
+      if (activeRoute.current !== sourceRoute || isCurrent?.() === false) return;
       if (
         !isEnrollmentPath(endpoint) &&
         error instanceof RequestError &&
@@ -279,7 +279,7 @@ export function App() {
       pendingRequests.current--;
     }
     if (approvalScope) setApprovalRevision((revision) => revision + 1);
-    if (activeRoute.current !== sourceRoute) return;
+    if (activeRoute.current !== sourceRoute || isCurrent?.() === false) return;
     if (!result.view && result.redirect) {
       await follow(result.redirect);
       return;

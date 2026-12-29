@@ -33,6 +33,7 @@ import { Panel, type Actions } from "./shared";
 import { useAction } from "./use-action";
 
 const path = "/account/passkeys";
+const passkeyLimit = 10;
 const supported =
   window.isSecureContext &&
   typeof PublicKeyCredential !== "undefined" &&
@@ -438,6 +439,13 @@ export function Passkeys({
     previous: Passkey[];
     step: RegistrationStep;
   }>();
+  const restoreFocus = useRef<"add" | "title" | null>(null);
+  useEffect(() => {
+    if (!restoreFocus.current || attempt || action.busy) return;
+    const target = restoreFocus.current === "add" ? addRef.current : null;
+    restoreFocus.current = null;
+    (target ?? titleRef.current)?.focus();
+  }, [attempt, action.busy]);
   const keys = data.passkeys ?? [];
   if (!data.passkey_enabled && !keys.length) return null;
   const hasBackup = data.has_password || data.readiness.oidc;
@@ -447,7 +455,7 @@ export function Passkeys({
       ? "passkey_unsupported"
       : !hasBackup
         ? "passkey_backup_required"
-        : keys.length >= 10
+        : keys.length >= passkeyLimit
           ? "passkey_limit"
           : undefined;
   function add() {
@@ -462,9 +470,14 @@ export function Passkeys({
   }
   function close() {
     action.cancel();
+    // Revalidation may finish before React commits the refreshed list. Avoid
+    // focusing a trigger that the first or last registration will remove.
+    restoreFocus.current =
+      attempt?.step === "done" &&
+      (!attempt.previous.length || attempt.previous.length + 1 >= passkeyLimit)
+        ? "title"
+        : "add";
     setAttempt(undefined);
-    // The first registration moves the trigger. The tenth removes it.
-    requestAnimationFrame(() => (addRef.current ?? titleRef.current)?.focus());
   }
   function rename(key: Passkey) {
     editor(

@@ -472,6 +472,7 @@ export type Actions = {
     endpoint: string,
     values?: Values,
     after?: (() => void) | { onRefreshed: () => void },
+    isCurrent?: () => boolean,
   ) => Promise<void>;
   ask: (
     title: Message,

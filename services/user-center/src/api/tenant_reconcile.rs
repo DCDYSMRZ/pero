@@ -52,7 +52,8 @@ FROM (
     SELECT h.tenant_id, h.user_id AS sub, t.name AS tenant_name,
            m.role AS membership_role, t.kind AS tenant_kind,
            t.status AS tenant_status, m.status AS membership_status,
-           t.auth_version AS tenant_version, m.auth_version AS membership_version,
+           pero_tenant_version(t.auth_version,e.epoch) AS tenant_version,
+           m.auth_version AS membership_version,
            (u.status='active' AND u.deleted_at IS NULL) AS user_active,
            (app.status='active'
             AND (app.tenant_mode='both' OR app.tenant_mode=t.kind)
@@ -69,6 +70,7 @@ FROM (
     JOIN users u ON u.id=h.user_id
     JOIN effective_user_app_access a ON a.user_id=h.user_id AND a.app_id=$1
     JOIN apps app ON app.id=$1
+    LEFT JOIN tenant_app_epochs e ON e.tenant_id=t.id AND e.app_id=app.id
     WHERE NOT app.system
 ) membership
 "#;

@@ -15,7 +15,7 @@ cache_key_specs! {
     }
 
     pub integration_test: IntegrationTestKey => IntegrationTestValue {
-        pattern: "integration_test:{hash}", ttl: 600, args: (hash: &str),
+        pattern: "integration_test:v2:{hash}", ttl: 600, args: (hash: &str),
     }
 
     pub mfa_attempt: MfaAttemptKey => u32 { pattern: "mfa_attempt:{user}", ttl: 300, args: (user: &str), }
@@ -93,6 +93,8 @@ pub struct SocialLinkValue {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IntegrationTestValue {
+    #[serde(default)]
+    pub binding: Option<DiagnosticBinding>,
     pub user_id: uuid::Uuid,
     pub session_id: uuid::Uuid,
     pub app_id: uuid::Uuid,
@@ -100,4 +102,23 @@ pub struct IntegrationTestValue {
     pub verifier: String,
     pub nonce: String,
     pub code: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DiagnosticBinding {
+    pub request_id: uuid::Uuid,
+    pub expires_at: i64,
+    pub client_version: i64,
+    pub access_version: i64,
+    pub workspace: DiagnosticWorkspace,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticWorkspace {
+    System,
+    Tenant {
+        id: uuid::Uuid,
+        version: i64,
+        member_version: i64,
+    },
 }

@@ -1,3 +1,6 @@
+mod history;
+pub(crate) use history::{Event, Filter, Queue, SYNC_CLIENT};
+
 use std::{future::Future, time::Duration};
 
 use sea_orm::DbErr;
@@ -7,6 +10,7 @@ use crate::state::app::AppState;
 pub(super) async fn poll_queue<F>(
     state: AppState,
     queue: &'static str,
+    concurrency: usize,
     deliver_one: impl Fn(AppState) -> F + Copy + Send + 'static,
 ) where
     F: Future<Output = Result<bool, DbErr>> + Send + 'static,
@@ -15,20 +19,20 @@ pub(super) async fn poll_queue<F>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        batch(&state, queue, deliver_one).await;
+        batch(&state, queue, concurrency, deliver_one).await;
     }
 }
 
 pub(super) async fn batch<F>(
     state: &AppState,
     queue: &'static str,
+    concurrency: usize,
     deliver_one: impl Fn(AppState) -> F + Copy + Send + 'static,
 ) where
     F: Future<Output = Result<bool, DbErr>> + Send + 'static,
 {
-    // Four independent deliveries can wait on I/O at once, up to twenty per pass.
     let mut workers = tokio::task::JoinSet::new();
-    for _ in 0..4 {
+    for _ in 0..concurrency {
         let state = state.clone();
         workers.spawn(async move {
             for _ in 0..5 {
