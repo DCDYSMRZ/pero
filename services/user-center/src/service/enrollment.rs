@@ -1273,32 +1273,6 @@ async fn audit<C: ConnectionTrait>(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exact_domain_and_independent_modes() {
-        let mut p = Policy {
-            app_id: None,
-            mode: "self_service".into(),
-            domains: vec!["example.com".into()],
-            first_login_auto_access: false,
-            approval_required: true,
-            emergency_stop: false,
-            version: 1,
-        };
-        assert!(eligible(&p, Some("a@example.com"), false, false).is_ok());
-        assert!(eligible(&p, Some("a@sub.example.com"), false, false).is_err());
-        p.mode = "invite_only".into();
-        assert!(eligible(&p, Some("a@example.com"), false, false).is_err());
-        assert!(eligible(&p, Some("a@external.com"), true, true).is_ok());
-        assert!(eligible(&p, None, true, false).is_err());
-        assert!(eligible(&p, None, true, true).is_ok());
-        p.emergency_stop = true;
-        assert!(eligible(&p, Some("a@example.com"), true, false).is_err());
-    }
-}
-
 /// The same filtered query drives the approval desk and the owner's progress list.
 #[derive(Default, Deserialize)]
 pub struct ListQuery {
@@ -1475,4 +1449,30 @@ pub async fn owner_action(
     audit(&txn, &user, &format!("enrollment_{action}"), id).await?;
     txn.commit().await?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_domain_and_independent_modes() {
+        let mut p = Policy {
+            app_id: None,
+            mode: "self_service".into(),
+            domains: vec!["example.com".into()],
+            first_login_auto_access: false,
+            approval_required: true,
+            emergency_stop: false,
+            version: 1,
+        };
+        assert!(eligible(&p, Some("a@example.com"), false, false).is_ok());
+        assert!(eligible(&p, Some("a@sub.example.com"), false, false).is_err());
+        p.mode = "invite_only".into();
+        assert!(eligible(&p, Some("a@example.com"), false, false).is_err());
+        assert!(eligible(&p, Some("a@external.com"), true, true).is_ok());
+        assert!(eligible(&p, None, true, false).is_err());
+        assert!(eligible(&p, None, true, true).is_ok());
+        p.emergency_stop = true;
+        assert!(eligible(&p, Some("a@example.com"), true, false).is_err());
+    }
 }

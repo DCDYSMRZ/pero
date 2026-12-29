@@ -8,7 +8,7 @@ RUN pnpm build
 
 # Use Docker's bundled BuildKit frontend; no extra frontend image download is needed.
 # Pin official image digests; the builder targets Linux amd64.
-FROM docker.io/library/rust:1.100.1-bookworm@sha256:544d4010f765adba2f996d292a7c7e17ba6e980e9e55752568d861fa292bd601 AS builder
+FROM docker.io/library/rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake pkg-config python3 perl \
     && rm -rf /var/lib/apt/lists/*
