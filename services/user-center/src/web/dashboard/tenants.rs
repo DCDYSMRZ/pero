@@ -61,14 +61,16 @@ pub async fn detail(
         Ok(v) => v,
         Err(e) => return util::management_response(Err(e)),
     };
-    let apps = match svc::apps(&s.db, id).await {
-        Ok(v) => v,
-        Err(e) => return util::management_response(Err(e)),
-    };
+    let (apps, impact) =
+        match tokio::try_join!(svc::apps(&s.db, id), svc::admission_impact(&s.db, id),) {
+            Ok(v) => v,
+            Err(e) => return util::management_response(Err(e)),
+        };
     let page = AdminPage::new(&s, jar, admin);
     util::view_response(
         "TenantAdminDetailView",
-        serde_json::json!({"layout":page.layout,"csrf_token":page.csrf_token,"tenant":tenant,"members":members,"apps":apps}),
+        serde_json::json!({"layout":page.layout,"csrf_token":page.csrf_token,"tenant":tenant,
+            "members":members,"apps":apps,"admission_impact":impact}),
         page.jar,
     )
 }

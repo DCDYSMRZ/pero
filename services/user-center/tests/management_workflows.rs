@@ -1,5 +1,9 @@
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/diagnostics.rs"]
+mod diagnostics;
+#[path = "support/upgrade_workflow.rs"]
+mod upgrade_workflow;
 
 use axum::{
     Router,
@@ -13,6 +17,10 @@ use tower::ServiceExt;
 use user_center::{config::AppConfig, state::app::AppState};
 use uuid::Uuid;
 
+#[path = "support/delivery_governance.rs"]
+mod delivery_governance;
+#[path = "support/tenant_admission.rs"]
+mod tenant_admission;
 // Keep integration workloads below the credential worker limit.
 static TEST_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
 
@@ -1389,6 +1397,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::build(false).await
+    }
+    async fn build(upgrade_from_002: bool) -> Self {
         let permit = TEST_JOBS.acquire().await.unwrap();
         let database = database::DatabaseFixture::new().await;
         let config:AppConfig=serde_json::from_value(json!({
@@ -1399,8 +1410,13 @@ impl Fixture {
             "notification":{"endpoint":"https://notifications.example.test","bearer_token":"test-gateway-secret"},
             "password_reset":{"signing_key":"workflow-test-reset-key-long-enough"}
         })).unwrap();
-        let (db, guard) = user_center::db::init::init_db(&config).await.unwrap();
-        database.migrate(&db).await;
+        let (db, guard) = if upgrade_from_002 {
+            upgrade_workflow::previous_release(&config).await
+        } else {
+            let pair = user_center::db::init::init_db(&config).await.unwrap();
+            database.migrate(&pair.0).await;
+            pair
+        };
         let state = AppState::new(
             config.clone(),
             db,
@@ -3276,6 +3292,57 @@ async fn approval_progress_members_and_audit_share_existing_security() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn resync_progress_does_not_keep_an_unattended_admin_logged_in() {
+    let f = Fixture::new().await;
+    let (cookies, _) = f.admin_login().await;
+    let router = user_center::router::build(f.state.clone());
+    let preview = format!("/dashboard/account-sync-resync?client={}", f.client);
+    let progress = format!("{preview}&progress=true");
+    let last_seen = async || {
+        f.state
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT last_seen_at FROM sso_sessions WHERE user_id=$1",
+                [f.admin.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<time::OffsetDateTime>("", "last_seen_at")
+            .unwrap()
+    };
+    f.sql(
+        "UPDATE sso_sessions SET last_seen_at=now()-interval '1 minute' WHERE user_id=$1",
+        vec![f.admin.into()],
+    )
+    .await;
+    let before = last_seen().await;
+    for path in [&preview, &progress] {
+        let (_, result, _) = call(&router, &cookies, path, None).await;
+        assert_eq!(result["client_id"], f.client.to_string());
+        assert_eq!(last_seen().await, before);
+    }
+    let (_, page, _) = call(&router, &cookies, "/dashboard/notifications", None).await;
+    assert_eq!(page["view"], "NotificationListView");
+    assert!(last_seen().await > before);
+    f.sql(
+        "UPDATE sso_sessions SET last_seen_at=now()-interval '1 hour' WHERE user_id=$1",
+        vec![f.admin.into()],
+    )
+    .await;
+    let (_, challenge, _) = call(&router, &cookies, &progress, None).await;
+    assert!(
+        challenge["redirect"]
+            .as_str()
+            .unwrap()
+            .starts_with("/account/login?")
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn account_reads_respect_session_lifetime_and_pending_contact_changes() {
     let f = Fixture::new().await;
     let (cookie, _, session, _) = f.login(f.user).await;
@@ -4231,7 +4298,7 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         .await
         .unwrap()
         .unwrap();
-    let url = user_center::service::integration::start(&f.state, &session, f.app, f.client)
+    let url = user_center::service::integration::start(&f.state, &session, f.app, f.client, None)
         .await
         .unwrap();
     let request_id = url::Url::parse(&url)
@@ -4290,7 +4357,10 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         Some(&[("csrf_token", &csrf), ("token", token), ("action", "retry")]),
     )
     .await;
-    assert_eq!(retry["redirect"], "/sso/consent");
+    assert_eq!(
+        retry["redirect"],
+        format!("/sso/consent?diagnostic={request_id}")
+    );
     f.state
         .oauth_service()
         .deny_authorization_request(&request, &session)
@@ -4311,7 +4381,29 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         saved.try_get::<Vec<String>>("", "scopes").unwrap(),
         vec!["openid", "profile"]
     );
-    for public in [false, true] {
+    let org = diagnostics::organization(&f).await;
+    f.sql(
+        "UPDATE apps SET tenant_mode='both' WHERE id=$1",
+        vec![f.app.into()],
+    )
+    .await;
+    let personal = user_center::service::tenant_context::choices(&f.state.db, f.admin, f.app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == "personal")
+        .unwrap()
+        .id;
+    let existing =
+        database::client_session(&f.state.db, f.admin, f.app, f.client, session.id, Some(org))
+            .await;
+    let context = user_center::service::tenant_context::active(&f.state.db, f.admin, f.app, org)
+        .await
+        .unwrap()
+        .unwrap();
+    let business = Uuid::now_v7();
+    f.sql("INSERT INTO refresh_tokens(id,token_hash,user_id,app_id,client_id,session_id,client_session_id,scopes,expires_at,tenant_id,tenant_version,tenant_member_version) VALUES($1,$2,$3,$4,$5,$6,$7,ARRAY['openid'],now()+interval '1 hour',$8,$9,$10)", vec![business.into(),pero_utils::crypto::sha256_hex(&pero_utils::crypto::generate_token()).into(),f.admin.into(),f.app.into(),f.client.into(),session.id.into(),existing.into(),org.into(),context.tenant_version.into(),context.tenant_member_version.into()]).await;
+    for (public, expected) in [(false, personal), (true, org)] {
         if public {
             f.sql(
                 "UPDATE oauth_clients SET type='public',secret_hash=NULL WHERE id=$1",
@@ -4319,34 +4411,33 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
             )
             .await;
         }
-        let (_, start, _) = call(
-            &router,
-            &cookies,
-            &path,
-            Some(&[
-                ("csrf_token", &csrf),
-                ("action", "start"),
-                ("client_id", &f.client.to_string()),
-            ]),
-        )
-        .await;
+        let client_id = f.client.to_string();
+        let org_id = org.to_string();
+        let mut start_form = vec![
+            ("csrf_token", csrf.as_str()),
+            ("action", "start"),
+            ("client_id", &client_id),
+        ];
+        if public {
+            start_form.push(("tenant_id", &org_id));
+        }
+        let (_, start, _) = call(&router, &cookies, &path, Some(&start_form)).await;
         let authorize = url::Url::parse(start["redirect"].as_str().unwrap()).unwrap();
         let authorize_path = format!("{}?{}", authorize.path(), authorize.query().unwrap());
         let (other_cookies, _, _, _) = f.login(f.user).await;
         let (_, rejected, _) = call(&router, &other_cookies, &authorize_path, None).await;
         assert_eq!(rejected["redirect"], "/dashboard/apps");
-        let (_, _, headers) = call(&router, &cookies, &authorize_path, None).await;
-        let extra = headers
-            .get_all("set-cookie")
-            .iter()
-            .map(|v| v.to_str().unwrap().split(';').next().unwrap())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let consent_cookies = format!("{cookies}; {extra}");
-        let (_, consent, _) = call(&router, &consent_cookies, "/sso/consent", None).await;
+        let (_, redirected, _) = call(&router, &cookies, &authorize_path, None).await;
+        let (_, consent, _) = call(
+            &router,
+            &cookies,
+            redirected["redirect"].as_str().unwrap(),
+            None,
+        )
+        .await;
         let (_, accepted, _) = call(
             &router,
-            &consent_cookies,
+            &cookies,
             "/sso/consent",
             Some(&[
                 ("csrf_token", &csrf),
@@ -4375,6 +4466,23 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         );
         let target = url::Url::parse(accepted["redirect"].as_str().unwrap()).unwrap();
         let callback_path = format!("{}?{}", target.path(), target.query().unwrap());
+        let (_, logged_out, _) = call(&router, "", &callback_path, None).await;
+        assert_eq!(logged_out["redirect"], "/dashboard/apps");
+        let ticket_key = |ticket: &str| {
+            user_center::cache::key::integration_test
+                .key(&pero_utils::crypto::sha256_hex(ticket))
+                .unwrap()
+        };
+        let state = target
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .unwrap()
+            .1;
+        let key = ticket_key(&state);
+        let mut flow = f.state.cache.get(key.clone()).await.unwrap().unwrap();
+        flow.binding.as_mut().unwrap().expires_at =
+            time::OffsetDateTime::now_utc().unix_timestamp() + 60;
+        f.state.cache.set(key, &flow).await.unwrap();
         // A different session cannot consume this callback's state.
         let (other, _, other_sid, _) = f.login(f.admin).await;
         f.sql(
@@ -4388,10 +4496,37 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         let (status, callback_result, _) = call(&router, &cookies, &callback_path, None).await;
         assert_eq!(status, StatusCode::OK);
         let result_path = callback_result["redirect"].as_str().unwrap();
+        let (_, replay, _) = call(&router, &cookies, &callback_path, None).await;
+        assert_eq!(replay["redirect"], "/dashboard/apps");
         assert!(!result_path.contains("code="));
         let (_, ready, _) = call(&router, &cookies, result_path, None).await;
         let ticket = ready["data"]["test"].as_str().unwrap();
         assert_eq!(ready["data"]["test_ready"], true);
+        assert_eq!(ready["data"]["test_tenant_id"], expected.to_string());
+        let pending = user_center::service::integration::flow(&f.state, ticket, &session, f.app)
+            .await
+            .unwrap();
+        let proof = user_center::service::token::TokenRequest {
+            grant_type: "authorization_code".into(),
+            device_code: None,
+            code: pending.code,
+            redirect_uri: Some(callback.into()),
+            code_verifier: Some(pending.verifier),
+            refresh_token: None,
+            scope: None,
+            client_id: client_id.clone(),
+            client_secret: (!public).then(|| f.secret.clone()),
+        };
+        let endpoint = user_center::service::token::TokenService::new(&f.state);
+        assert!(endpoint.token(&proof, &client_id).await.is_err());
+        // The request can expire before its code. ON DELETE SET NULL must not
+        // turn a diagnostic into a grant usable by the public token endpoint.
+        f.sql(
+            "DELETE FROM authorization_requests WHERE id=$1",
+            vec![pending.binding.unwrap().request_id.into()],
+        )
+        .await;
+        assert!(endpoint.token(&proof, &client_id).await.is_err());
         if !public {
             let (status, _, _) = call(
                 &router,
@@ -4408,6 +4543,21 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
         }
+        // Neither ticket rotation nor a rejected client secret restarts the TTL.
+        let ttl = f
+            .state
+            .cache
+            .command(
+                "TTL",
+                &[pero_cache_redis::CommandArg::str(
+                    ticket_key(ticket).as_str(),
+                )],
+            )
+            .await
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        assert!((1..=60).contains(&ttl));
         let mut form = vec![
             ("csrf_token", csrf.as_str()),
             ("action", "finish"),
@@ -4421,28 +4571,31 @@ async fn guided_integration_completes_authorization_and_validates_tokens() {
         let (status, done, _) = call(&router, &cookies, &path, Some(&form)).await;
         assert_eq!(status, StatusCode::OK, "{done}");
         assert_eq!(done["data"]["test_success"], true);
-        assert!(done["data"].get("access_token").is_none());
+        assert_eq!(done["data"]["test_tenant_id"], expected.to_string());
+        assert!(endpoint.token(&proof, &client_id).await.is_err());
+        for field in ["access_token", "refresh_token", "id_token", "client_secret"] {
+            assert!(done["data"].get(field).is_none());
+        }
         let (status, expired, _) = call(&router, &cookies, result_path, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(expired["view"], "IntegrationView");
         assert_eq!(expired["data"]["test"], "");
         assert_eq!(expired["data"]["error"], "integration_test_expired");
     }
-    let rows = f
-        .state
-        .db
-        .query_all_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT revoked_at FROM refresh_tokens".to_string(),
-        ))
-        .await
-        .unwrap();
-    assert!(!rows.is_empty());
-    assert!(rows.iter().all(|r| {
-        r.try_get::<Option<time::OffsetDateTime>>("", "revoked_at")
-            .unwrap()
-            .is_some()
-    }));
+    // Issuance is rolled back, including temporary refresh tokens and RP sessions.
+    let row = f.state.db.query_one_raw(Statement::from_string(DbBackend::Postgres,
+        "SELECT (SELECT count(*) FROM refresh_tokens) AS refresh,
+                (SELECT id FROM refresh_tokens WHERE revoked_at IS NULL) AS business,
+                (SELECT array_agg(id) FROM client_sessions WHERE revoked_at IS NULL) AS sessions,
+                (SELECT count(*) FROM authorization_codes WHERE consumed_at IS NOT NULL AND client_session_id IS NULL) AS consumed"))
+        .await.unwrap().unwrap();
+    assert_eq!(row.try_get::<i64>("", "refresh").unwrap(), 1);
+    assert_eq!(row.try_get::<Uuid>("", "business").unwrap(), business);
+    assert_eq!(
+        row.try_get::<Vec<Uuid>>("", "sessions").unwrap(),
+        vec![existing]
+    );
+    assert_eq!(row.try_get::<i64>("", "consumed").unwrap(), 2);
     f.cleanup().await;
 }
 

@@ -165,7 +165,10 @@ fn visible_events(super_admin: bool) -> sea_orm::Select<audit_events::Entity> {
         rows
     } else {
         rows.filter(sea_orm::sea_query::Expr::cust(
-            "action NOT LIKE 'group.%' AND action NOT LIKE '/dashboard/groups%'",
+            "action NOT LIKE 'group.%' AND action NOT LIKE '/dashboard/groups%'
+             AND action NOT LIKE '/dashboard/account-sync-deliveries/%'
+             AND action NOT LIKE '/dashboard/logout-deliveries/%'
+             AND action <> '/dashboard/clients/{id}/resync'",
         ))
     }
 }
@@ -278,6 +281,7 @@ async fn snapshot(
         Some("users") => {
             "SELECT jsonb_build_object('username',username,'nickname',nickname,'status',status,'email_verified',email_verified_at IS NOT NULL,'phone_verified',phone_verified_at IS NOT NULL) AS value FROM users WHERE id=$1"
         }
+        Some("clients") if parts.get(4) == Some(&"resync") => return Ok(serde_json::json!({})),
         Some("clients") => {
             "SELECT jsonb_build_object('identifier',identifier,'status',status,'type',type,'purpose',purpose,'service_introspection_enabled',service_introspection_enabled,'redirect_uris',redirect_uris,'post_logout_redirect_uris',post_logout_redirect_uris,'backchannel_logout_uri',backchannel_logout_uri,'account_sync_enabled',account_sync_enabled,'account_sync_uri',account_sync_uri,'scopes',scopes,'grant_types',grant_types,'require_pkce',require_pkce,'access_token_ttl_seconds',access_token_ttl_seconds,'refresh_token_ttl_seconds',refresh_token_ttl_seconds,'id_token_ttl_seconds',id_token_ttl_seconds,'previous_secret_expires_at',previous_secret_expires_at) AS value FROM oauth_clients WHERE id=$1"
         }

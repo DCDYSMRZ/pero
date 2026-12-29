@@ -43,9 +43,10 @@ STAGE="$(mktemp -d "$ROOT/deploy/.pero-image.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 docker image save --platform linux/amd64 "$IMAGE" | gzip > "$STAGE/$ARCHIVE"
 mv -f "$STAGE/$ARCHIVE" "$ROOT/deploy/$ARCHIVE"
-(cd "$ROOT/deploy" && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
 printf 'PERO_IMAGE_TAG=%s\n' "$IMAGE_TAG" > "$STAGE/pero-image.env"
 mv -f "$STAGE/pero-image.env" "$ROOT/deploy/pero-image.env"
+(cd "$ROOT/deploy" && shasum -a 256 "$ARCHIVE" pero-image.env pero/compose.yaml > "$STAGE/$ARCHIVE.sha256")
+mv -f "$STAGE/$ARCHIVE.sha256" "$ROOT/deploy/$ARCHIVE.sha256"
 echo "Image: $IMAGE ($PLATFORM)"
 echo "Archive: $ROOT/deploy/$ARCHIVE"
 cat "$ROOT/deploy/$ARCHIVE.sha256"

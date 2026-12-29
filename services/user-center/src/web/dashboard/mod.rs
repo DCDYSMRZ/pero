@@ -25,6 +25,8 @@ use axum::routing::{get, post};
 use crate::state::app::AppState;
 use guard::require_admin_middleware;
 
+const RESYNC_PREVIEW_PATH: &str = "/dashboard/account-sync-resync";
+
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/dashboard/groups", get(groups::list).post(groups::save))
@@ -76,6 +78,19 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/dashboard/audit", get(audit::list))
         .route("/dashboard/audit/{id}", get(audit::detail))
         .route("/dashboard/notifications", get(notifications::list))
+        .route("/dashboard/logout-deliveries", get(notifications::logouts))
+        .route(
+            "/dashboard/account-sync-deliveries",
+            get(notifications::syncs),
+        )
+        .route(
+            "/dashboard/account-sync-resync",
+            get(notifications::preview),
+        )
+        .route(
+            "/dashboard/clients/{id}/resync",
+            post(notifications::resync),
+        )
         .route(
             "/dashboard/notifications/{id}/retry",
             post(notifications::retry),

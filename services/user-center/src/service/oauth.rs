@@ -267,6 +267,18 @@ impl<'a> OAuthService<'a> {
             .await
             .map_err(|e| OAuthError::Internal(crate::db::error::to_app_error(e)))?
             .ok_or(OAuthError::AccessDenied)?;
+        // Read Redis before acquiring any policy locks. Compare the snapshot
+        // again below against the live, locked grant, not the consent page.
+        let diagnostic = if request.diagnostic_session_id.is_some() {
+            Some(
+                super::integration::request_binding(self.cache, session, &request)
+                    .await
+                    .map_err(OAuthError::Internal)?
+                    .ok_or(OAuthError::AccessDenied)?,
+            )
+        } else {
+            None
+        };
         let open_access = grant_consent
             && request.tenant_id.is_some()
             && request.diagnostic_session_id.is_none()
@@ -389,6 +401,15 @@ impl<'a> OAuthService<'a> {
             ),
             _ => return Err(OAuthError::AccessDenied),
         };
+        if let Some(binding) = diagnostic
+            && (binding.client_version != client.token_version
+                || binding.access_version != access.token_version
+                || binding.expires_at <= now.unix_timestamp()
+                || binding.workspace
+                    != crate::cache::key::DiagnosticWorkspace::from_context(tenant.as_ref()))
+        {
+            return Err(OAuthError::AccessDenied);
+        }
         let takeover_allowed = grant_consent
             && confirm_takeover
             && !has_prompt(auth_request.prompt.as_deref(), "none");
@@ -416,7 +437,7 @@ impl<'a> OAuthService<'a> {
             &txn,
             auth_code::CreateParams {
                 code_hash,
-                authorization_request_id: Some(auth_request.id),
+                request: Some(&auth_request),
                 user_id: session.user_id,
                 app_id: auth_request.app_id,
                 tenant,

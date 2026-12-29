@@ -6,7 +6,7 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   Link as RouterLink,
   useRevalidator,
@@ -42,8 +42,31 @@ export function Integration({
   const [params, setParams] = useSearchParams();
   const revalidator = useRevalidator();
   const [type, setType] = useState("confidential");
+  const [chosen, setChosen] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const tenants = d.app.system ? undefined : d.diagnostic_tenants;
+  const selected =
+    tenants?.length === 1
+      ? tenants[0]
+      : tenants?.find((tenant) => tenant.id === chosen);
+  const tested = tenants?.find((tenant) => tenant.id === d.test_tenant_id);
+  const workspace = (tenant: NonNullable<typeof tenants>[number]) =>
+    `${tenant.kind === "personal" ? t("个人空间") : t("组织空间")} · ${tenant.name} (${tenant.id})`;
   const c = d.clients.find((c) => c.id === d.selected_client);
   const base = `/dashboard/apps/${d.app.id}/integration`;
+  // Invalidate immediately: the router may still be loading the next client.
+  const revision = useRef(0);
+  // Revalidation can replace the default client without changing the route.
+  useLayoutEffect(
+    () => () => {
+      revision.current++;
+    },
+    [],
+  );
+  function diagnose(values: Parameters<Actions["mutate"]>[1]) {
+    const current = ++revision.current;
+    return mutate(base, values, undefined, () => current === revision.current);
+  }
   const issuer = d.issuer.replace(/\/$/, "");
   const browser = c?.grant_types?.includes("authorization_code") ?? true;
   const configuration = c
@@ -101,6 +124,13 @@ export function Integration({
       )}
       {d.test_success && (
         <Alert severity="success" sx={{ mb: 2 }}>
+          {d.test_tenant_id && (
+            <Typography sx={{ overflowWrap: "anywhere" }}>
+              {t("已验证空间：{{0}}", {
+                "0": tested ? workspace(tested) : d.test_tenant_id,
+              })}
+            </Typography>
+          )}
           {t(
             "诊断成功：授权回调、state、PKCE、令牌兑换、ID Token 签名与 nonce、访问令牌在线状态均已通过。",
           )}
@@ -172,6 +202,8 @@ export function Integration({
               label={t("OAuth 客户端")}
               value={c?.id || ""}
               onChange={(e) => {
+                revision.current++;
+                setChosen("");
                 const next = new URLSearchParams(params);
                 next.set("client", e.target.value);
                 next.delete("test");
@@ -232,28 +264,87 @@ export function Integration({
               )}
             </Typography>
             <Copyable value={d.callback_uri} block />
-            {!d.test_ready ? (
-              <FieldsForm
-                fields={[]}
-                label={t("开始测试登录")}
-                submit={() =>
-                  mutate(base, { action: "start", client_id: c.id })
-                }
-              />
+            {!d.app.system && !tenants && (
+              <Alert severity="warning">
+                {t(
+                  "当前服务端仅支持默认诊断，无法确认指定空间。请选择默认流程或升级服务端。",
+                )}
+              </Alert>
+            )}
+            {tenants?.length === 0 ? (
+              <>
+                <Alert severity="warning">
+                  {t(
+                    "暂无可用空间。请检查测试账号的应用资格、组织成员身份及组织应用准入。诊断不会开通权限。",
+                  )}
+                </Alert>
+                <Stack direction="row" sx={{ flexWrap: "wrap" }}>
+                  <Button
+                    component={RouterLink}
+                    to={`/dashboard/apps/${d.app.id}/members`}
+                  >
+                    {t("检查应用成员")}
+                  </Button>
+                  <Button component={RouterLink} to="/dashboard/tenants">
+                    {t("检查组织准入")}
+                  </Button>
+                </Stack>
+              </>
+            ) : !d.test_ready ? (
+              <>
+                {tenants && (
+                  <TextField
+                    select
+                    required
+                    label={t("诊断空间")}
+                    value={selected?.id ?? ""}
+                    disabled={submitting}
+                    onChange={(event) => setChosen(event.target.value)}
+                    helperText={!selected && t("请选择要验证的空间。")}
+                  >
+                    {tenants.map((tenant) => (
+                      <MenuItem
+                        key={tenant.id}
+                        value={tenant.id}
+                        sx={{ whiteSpace: "normal", overflowWrap: "anywhere" }}
+                      >
+                        {workspace(tenant)}
+                      </MenuItem>
+                    ))}
+                  </TextField>
+                )}
+                <FieldsForm
+                  key={`${c.id}:${selected?.id ?? ""}`}
+                  fields={[]}
+                  disabled={Boolean(tenants && !selected)}
+                  onBusyChange={setSubmitting}
+                  label={t("开始测试登录")}
+                  submit={() =>
+                    diagnose({
+                      action: "start",
+                      client_id: c.id,
+                      ...(selected && { tenant_id: selected.id }),
+                    })
+                  }
+                />
+              </>
             ) : (
               <>
-                <Alert severity="success">
+                <Alert severity="success" sx={{ overflowWrap: "anywhere" }}>
+                  {tested && <Typography>{workspace(tested)}</Typography>}
                   {t(
                     "授权回调已收到。继续兑换令牌并验证签名；客户端密钥不会保存。",
                   )}
                 </Alert>
                 <FieldsForm
+                  key={d.test}
                   fields={
                     c.type === "public"
                       ? []
                       : [
                           {
                             name: "client_secret",
+                            autoComplete: "off",
                             label: t("客户端密钥"),
                             type: "password",
                             required: true,
@@ -262,7 +353,7 @@ export function Integration({
                   }
                   label={t("兑换并验证令牌")}
                   submit={(v) =>
-                    mutate(base, {
+                    diagnose({
                       ...v,
                       action: "finish",
                       client_id: c.id,
@@ -274,7 +365,7 @@ export function Integration({
             )}
             <Typography variant="caption">
               {t(
-                "诊断有效期为 10 分钟，绑定当前账号和会话。不会显示令牌，测试产生的刷新令牌立即撤销。",
+                "诊断有效期为 10 分钟，绑定当前账号和会话。不会显示令牌，也不会保留可用的测试刷新令牌。",
               )}
             </Typography>
           </Stack>

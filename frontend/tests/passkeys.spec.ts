@@ -117,6 +117,23 @@ test("retry uses a fresh challenge and a distinct name after cancellation and a 
   ).toBeFocused();
 });
 
+test("first registration restores focus when the trigger moves to the panel header", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("pero.lang", "en");
+    navigator.credentials.create = async () => ({ id: "test" }) as Credential;
+  });
+  await security(page);
+  const add = page.getByRole("button", { name: "Add passkey" });
+  await add.click();
+  await page
+    .getByRole("dialog", { name: "Passkey added" })
+    .getByRole("button", { name: "Done" })
+    .click();
+  await expect(add).toBeEnabled();
+  await expect(page.getByText("Passkeys", { exact: true })).toBeFocused();
+});
 test("the tenth registration still shows confirmation and disables further additions", async ({
   page,
 }) => {

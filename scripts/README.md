@@ -14,6 +14,10 @@ bash scripts/build-docker-image.sh
 
 需要已启动的 Docker、Buildx、Git、gzip 和 shasum。可用 `PERO_BUILD_JOBS` 调整镜像内的 Cargo 并行数，默认 2。镜像标签取自当前 `HEAD`，构建上下文使用工作区文件，发布前应提交要构建的改动。上线时应使用同一次构建生成的归档、校验文件和标签。
 
+### [deploy-docker-over-ssh.py](deploy-docker-over-ssh.py)
+
+`python3 scripts/deploy-docker-over-ssh.py deploy` 复用上述构建，校验文件覆盖归档、标签和 Compose。`--check` 只读检查，`--resume` 完成中断切换，`--rollback` 仅在镜像、实际迁移和配置兼容时执行。SSH 配置、备份引用、停服窗口和恢复步骤见[部署指南](../deploy/pero/README.md#更新现有部署)。远端执行的 `release-manager.py` 由该入口传送，不单独运行。
+
 ### [package-production-config.sh](package-production-config.sh)
 
 首次部署、清空重部署或重新安装生产配置时使用。默认从 `local/deploy/pero/config/` 读取 `production.toml`、`bootstrap.toml`、`keys/private.pem` 和 `keys/public.pem`。将源码的 `default.toml` 和同步后的生产配置一并归档，生成 `deploy/pero-config.tar.gz` 和对应的 `.sha256`。

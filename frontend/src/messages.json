@@ -144,6 +144,8 @@
   "last_super_admin": "不能移除最后一个有效超级管理员。",
   "notification_disabled": "通知渠道尚未配置或配置无效，暂时无法发送。",
   "notification_not_retryable": "通知已失效、正在投递或已排队，请刷新列表。",
+  "resync_unavailable": "请确认客户端已启用并配置账户同步回调，然后重新查看同步范围。",
+  "resync_conflict": "同步请求冲突，请刷新查看最新任务。",
   "enrollment_unavailable": "注册申请或邀请已失效，请重新发起。",
   "enrollment_flow_changed": "当前注册流程已变化，请刷新页面或重新打开办理链接。",
   "enrollment_existing_app_invitee": "此账号已存在，请联系应用管理员直接授予访问资格。",

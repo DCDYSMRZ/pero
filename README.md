@@ -56,7 +56,7 @@ GitHub Actions 在 `main` 检查通过后构建 Linux amd64 镜像，并通过 S
 
 本地开发、发布和 CI 的脚本清单见 [脚本说明](scripts/README.md)。
 
-首次部署使用空库。bootstrap 依序执行 `001_init.sql` 和 `002_account_portal_and_oauth_grants.sql`，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。开发库校验和不匹配时的处理步骤见 [数据库迁移与失败恢复](docs/database-migrations.md)。
+首次部署使用空库。bootstrap 依序执行随版本发布的全部迁移，通过结构验收后创建本地身份源、签名密钥和首个超级管理员。服务启动和独立迁移工具共用同一迁移器。服务在监听端口前核对迁移历史与校验和，执行待应用迁移并完成验收。从 `002` 升至 `003` 会增加组织应用准入版本、诊断授权码标记及投递治理表，不需要重新注册客户端或重新登录。先完成备份、在部署目录放置私有 `.pero-backup-ref`，排空旧实例和后台任务后再切换，不能混跑两个版本。旧程序不能识别已提交的新迁移，见 [数据库迁移与失败恢复](docs/database-migrations.md)。
 
 配置 `notification.smtp`、`notification.sms`（Twilio）或 HTTPS 网关后，服务将通知加密入库，由后台任务投递。数据库连接使用的 `app.encrypt_key` 必须保持一致。渠道配置、失败处理和重试规则见 [应用接入与运维](docs/application-portal-and-delivery.md)。
 
@@ -112,6 +112,8 @@ python3 scripts/check-osv.py # Python 3.11+
 pnpm --dir frontend audit
 ```
 
+上述专库回归包含 `management_workflows` 的 `upgrade_workflow`：从含有效和已撤销凭据及待投递事件的 `002` 升级，选择组织完成诊断、撤权再开通、核对个人空间和两个队列，并比较可回退的迁移清单。浏览器 `release_acceptance` 另用隔离账号和客户端走真实业务回调；生产发布只做只读探针，不能代替这项验收。
+
 依赖审计保留完整报告。`.github/security/advisory-policy.json` 按公告、包名和确切版本记录已核实的告警及复核期限，审计时仍输出这些告警。当前跟踪 `chrono 0.4.45` 的停止维护公告。该版本仅出现在依赖锁文件中，当前工作区的构建未启用它。未评估告警、撤包、复核期限到期或 OSV 返回不完整结果均令 CI 失败。前端主题源码保留 Minimal MIT 许可，构建锁定依赖版本。
 
 `sso.session_touch_interval_seconds` 在默认配置文件中设为 `10` 秒，减少高频请求刷新会话空闲时间产生的数据库写入。空闲到期时间最多提前该间隔，每次请求仍查询数据库撤销状态。该值不能超过 `30` 秒或空闲超时的 `1%`。将 `sso.session_idle_ttl_seconds` 设为低于 `1000` 秒时，需同时调低刷新间隔。设为 `0` 可按每次请求刷新。
@@ -136,7 +138,7 @@ Docker 镜像内的独立迁移入口为 `/opt/pero/prd/migrate.sh`。它通过 
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend exec playwright install chromium
 # 同上设置 PERO_TEST_DATABASE_URL 与 PERO_TEST_REDIS_URL 后运行
-PERO_BROWSER_TEST=1 cargo test -p user-center --locked --test logout -- --ignored
+PERO_BROWSER_TEST=1 cargo test -p user-center --locked --test logout --test account_features -- --ignored
 ```
 
 授权入口会在创建请求前检查客户端是否允许 `authorization_code`，不允许时向已验证的回调地址返回 `unauthorized_client`。密码重置的数据库等依赖故障返回 HTTP 503，输入和令牌校验错误保留原有页面提示。
@@ -184,6 +186,8 @@ bootstrap 在创建首个管理员账号时写入 `super_admin` 角色。后台�
 ## 通知投递运维
 
 后台 `/dashboard/notifications` 提供状态筛选、分页、脱敏收件人、尝试次数、最近失败类别及 HTTP 状态。普通通知的查看和重试分别需要 `notifications.read` 和 `notifications.retry`。账户同步与应用注销的投递记录和重试仅对超级管理员开放。重试需要通过 CSRF 校验和近期认证，并写入管理审计。
+
+超级管理员可以分别按客户端、投递状态和时间查询账户同步与应用注销历史，汇总覆盖对应队列的全部客户端。原事件重试不延长有效期。接收端长时间中断后，使用[重新同步当前状态](docs/account-lifecycle-sync.md)分批产生新的账户及成员事件；完成入队不是送达，过期注销不会重放。
 
 通知可通过 SMTP、Twilio 短信或 HTTPS 网关投递，复用数据库队列。队列和脱敏记录原子写入，投递成功后删除含凭据的加密载荷，只保留结果元数据。投递状态包括待投递、重试中、网关已接收、过期和取消；“网关已接收”仅表示网关返回 2xx，不代表邮件/短信最终送达。
 
@@ -262,10 +266,14 @@ Revocation 接受本客户端的 Access Token 或 Refresh Token，撤销令牌�
 
 应用详情中的 `/dashboard/apps/{id}/integration` 提供服务端 Web（confidential）与浏览器 SPA（public）的配置向导，复用已有客户端创建与一次性密钥展示；两种模板均要求授权码与 S256 PKCE。页面提供 Discovery/接入配置、应用/客户端状态、签名密钥、scope、grant、回调格式及测试账号成员资格检查。Token、introspection、revoke 均支持 `client_secret_basic` 与 `client_secret_post`；不得同时提交 Basic 和表单密钥，public 客户端不发送密钥，introspection 仍仅允许 confidential 客户端。
 
-运行真实授权诊断前，将页面给出的 `/oauth2/diagnostic/callback` 额外登记到所选客户端的回调列表，并授予当前测试账号应用访问资格。开始测试会生成绑定账号、当前会话和客户端的 state、nonce、PKCE；同意授权后，回调移除地址栏中的授权码，诊断状态在 Redis 保留 10 分钟。confidential 客户端需在页面输入密钥完成兑换，密钥不保存；public 客户端无需密钥。服务端验证 ID Token 签名、issuer/audience、nonce、sid、token/code hash 和访问令牌在线状态，只返回检查结果，不返回令牌，立即撤销本次测试刷新令牌；其他应用授权不受影响。诊断成功并不证明业务应用的实际回调、Cookie、退出及在线撤销处理正确，仍需接入方验收。诊断完成后可移除额外回调地址。
+运行真实授权诊断前，将页面给出的 `/oauth2/diagnostic/callback` 额外登记到所选客户端的回调列表，并授予当前测试账号应用访问资格。超级管理员仅能选择自己在目标应用已有的空间；没有可用空间时检查账号资格、组织成员和组织准入，诊断不会替你开通。唯一空间默认选中，多个空间需选择（包括同时有个人和组织空间时）。系统应用不使用空间。切换客户端会清除上一次诊断选择。
+
+`IntegrationView.data.diagnostic_tenants` 数组表示服务端支持空间选择。旧页面的 `action=start` 省略 `tenant_id` 时仍优先使用个人空间，否则仅接受唯一可用空间；显式传入不可用空间不会回退。新页面连到旧服务时只提供原有默认流程并提示升级，不能用默认诊断证明指定空间可用。切换版本后旧 Redis 诊断票据不再有效，请重新发起。
+
+诊断票据有效期 10 分钟，绑定账号、当前会话、应用、客户端、授权请求及预期空间。回调移除地址栏中的授权码。confidential 客户端需在页面输入密钥完成兑换，密钥不保存；public 客户端无需密钥。服务端验证 state、PKCE、ID Token 签名、issuer/audience、nonce、sid、token/code hash 和访问令牌在线状态，并核对两种令牌的空间和发起时的准入版本。仅返回结果和已验证空间，不返回令牌。令牌签发和在线验证在数据库保存点内执行，验证后回滚测试产生的会话、令牌及设备替换，单独标记授权码已使用，不改变已有业务会话。诊断成功并不证明业务应用的实际回调、Cookie、退出及在线撤销处理正确，仍需接入方验收。诊断完成后可移除额外回调地址。
 
 
-诊断请求由服务端内部入口创建，在数据库授权请求中记录不可由公开接口设置的 `diagnostic_session_id`，并绑定初始会话；公开 OAuth `state` 始终作为客户端不透明值原样处理，不保留内部前缀，也不通过 Redis 判断请求类型。批准或取消诊断均不修改已有业务 consent。票据过期、已使用或会话变化时显示可重新开始的页面；回调会话失效则回应用列表重新发起，不把旧诊断绑定转移到新会话。
+诊断请求由服务端内部入口创建，在数据库授权请求中记录不可由公开接口设置的 `diagnostic_session_id`，并绑定初始会话。授权码单独保存 `diagnostic_request_id`，清理授权请求后仍禁止公开令牌接口兑换。回调和密钥重试均沿用初始诊断的截止时间。公开 OAuth `state` 始终作为客户端不透明值原样处理，不保留内部前缀，也不通过 Redis 判断请求类型。批准或取消诊断均不修改已有业务 consent。票据过期、已使用或会话变化时显示可重新开始的页面；回调会话失效则回应用列表重新发起，不把旧诊断绑定转移到新会话。
 
 解除登录锁定采用先提交审计意图、再操作 Redis、最后记录结果的流程。意图写入失败时不解锁；Redis 失败或超时保留 pending（可能需要人工确认实际状态）；解锁已确认成功但结果写入失败时返回成功并保留带原因的 pending 记录，避免将数据库回滚误当作 Redis 回滚。重试解除锁定是幂等操作。
 

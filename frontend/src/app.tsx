@@ -54,6 +54,9 @@ export async function pageLoader({ request: navigation }: LoaderFunctionArgs) {
   const sequence = ++loaderSequence;
   try {
     const url = new URL(navigation.url);
+    // The two delivery queues load their own filtered pages.
+    if (url.pathname === "/dashboard/notifications")
+      url.searchParams.set("include_history", "false");
     const result = await request(url.pathname + url.search, undefined, {
       signal: navigation.signal,
     });
@@ -240,7 +243,12 @@ export function App() {
       } as ViewEnvelope);
     }
   }
-  const mutate: Actions["mutate"] = async (endpoint, values = {}, after) => {
+  const mutate: Actions["mutate"] = async (
+    endpoint,
+    values = {},
+    after,
+    isCurrent,
+  ) => {
     const sourceRoute = activeRoute.current;
     setNotice("");
     setPendingNotice(undefined);
@@ -265,7 +273,8 @@ export function App() {
         },
       );
     } catch (error) {
-      if (activeRoute.current !== sourceRoute) return;
+      if (activeRoute.current !== sourceRoute || isCurrent?.() === false)
+        return;
       if (
         !isEnrollmentPath(endpoint) &&
         error instanceof RequestError &&
@@ -279,7 +288,7 @@ export function App() {
       pendingRequests.current--;
     }
     if (approvalScope) setApprovalRevision((revision) => revision + 1);
-    if (activeRoute.current !== sourceRoute) return;
+    if (activeRoute.current !== sourceRoute || isCurrent?.() === false) return;
     if (!result.view && result.redirect) {
       await follow(result.redirect);
       return;

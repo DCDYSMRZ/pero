@@ -347,12 +347,21 @@ pub async fn clean_backchannel_deliveries(db: &DatabaseConnection) -> Result<u64
 }
 
 pub async fn clean_account_sync_deliveries(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {
-    clean_delivery_history(
+    let deliveries = clean_delivery_history(
         db,
         "account_sync_deliveries",
         "delivered_at IS NULL AND cancelled_at IS NULL AND expired_at IS NULL",
     )
-    .await
+    .await?;
+    let jobs = delete_before(
+        db,
+        "account_resync_jobs",
+        "finished_at < $1 - interval '30 days'",
+        "finished_at",
+        OffsetDateTime::now_utc(),
+    )
+    .await?;
+    Ok(deliveries + jobs)
 }
 
 pub async fn clean_expired_client_secrets(db: &DatabaseConnection) -> Result<u64, sea_orm::DbErr> {

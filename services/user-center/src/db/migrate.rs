@@ -2,20 +2,47 @@
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait};
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
+const VERIFY_SCHEMA: &str = include_str!("verify.sql");
 
 pub async fn migrate(db: &DatabaseConnection) -> Result<(), DbErr> {
-    apply(db, MIGRATIONS, include_str!("verify.sql")).await
+    apply(db, MIGRATIONS, VERIFY_SCHEMA).await
 }
 
-async fn apply(
-    db: &DatabaseConnection,
-    migrations: &[(&str, &str)],
-    verify: &str,
-) -> Result<(), DbErr> {
+#[derive(serde::Serialize)]
+pub struct ReleaseHistory {
+    pub compiled: Vec<(String, String)>,
+    pub applied: Vec<(String, String)>,
+}
+
+/// Inspect the same schema and serialize with startup, without creating or migrating anything.
+pub async fn release_history(db: &DatabaseConnection) -> Result<ReleaseHistory, DbErr> {
     let txn = db.begin().await?;
-    // Bound lock contention and DDL waits; all pending changes roll back together.
-    txn.execute_unprepared("SET LOCAL lock_timeout = '60s'; SET LOCAL statement_timeout = '120s'")
-        .await?;
+    txn.execute_unprepared(
+        "SET TRANSACTION READ ONLY; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='8s'",
+    )
+    .await?;
+    migration_lock(&txn).await?;
+    let applied = checked_history(&txn, MIGRATIONS).await?;
+    if applied.is_empty() {
+        return Err(DbErr::Custom("No applied migrations to verify".into()));
+    }
+    // A rollback target must pass the same schema checks as startup. An upgrade
+    // prefix does not yet have the objects introduced by the pending migrations.
+    let pending = &MIGRATIONS[applied.len()..];
+    if pending.is_empty() {
+        txn.execute_unprepared(VERIFY_SCHEMA).await?;
+    }
+    txn.rollback().await?;
+    let mut compiled = applied.clone();
+    compiled.extend(
+        pending
+            .iter()
+            .map(|(name, sql)| (name.to_string(), pero_utils::crypto::sha256_hex(sql))),
+    );
+    Ok(ReleaseHistory { compiled, applied })
+}
+
+async fn migration_lock(txn: &sea_orm::DatabaseTransaction) -> Result<(), DbErr> {
     txn.execute_unprepared("SELECT pg_advisory_xact_lock(hashtext('pero-schema-migrations'))")
         .await?;
     let version = txn
@@ -28,26 +55,54 @@ async fn apply(
     if version.try_get::<i32>("", "version")? < 180000 {
         return Err(DbErr::Custom("PostgreSQL 18+ required".into()));
     }
-    txn.execute_unprepared("CREATE TABLE IF NOT EXISTS schema_migrations(version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())").await?;
-    let applied = txn
+    Ok(())
+}
+
+async fn checked_history(
+    txn: &sea_orm::DatabaseTransaction,
+    migrations: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, DbErr> {
+    let rows = txn
         .query_all_raw(Statement::from_string(
             DbBackend::Postgres,
-            "SELECT version, checksum FROM schema_migrations ORDER BY version",
+            // Do not accept history found further down the search path, even on
+            // an upgrade where the full schema check must wait for pending DDL.
+            "SELECT version, checksum, tableoid = format('%I.schema_migrations',current_schema())::regclass AS local_history
+             FROM schema_migrations ORDER BY version",
         ))
         .await?;
     // Applied history must be an exact prefix, including its immutable checksums.
     // Squashed legacy databases deliberately require a fresh database or an explicit operator migration.
-    for (index, row) in applied.iter().enumerate() {
+    let mut applied = Vec::with_capacity(rows.len());
+    for (index, row) in rows.into_iter().enumerate() {
         let version: String = row.try_get("", "version")?;
         let checksum: String = row.try_get("", "checksum")?;
-        if !migrations.get(index).is_some_and(|(name, sql)| {
-            *name == version && pero_utils::crypto::sha256_hex(sql) == checksum
-        }) {
+        if !row.try_get::<bool>("", "local_history")?
+            || !migrations.get(index).is_some_and(|(name, sql)| {
+                *name == version && pero_utils::crypto::sha256_hex(sql) == checksum
+            })
+        {
             return Err(DbErr::Custom(format!(
                 "Migration history/checksum mismatch at {version}; restore the matching release or migrate to a fresh database"
             )));
         }
+        applied.push((version, checksum));
     }
+    Ok(applied)
+}
+
+async fn apply(
+    db: &DatabaseConnection,
+    migrations: &[(&str, &str)],
+    verify: &str,
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    // Bound lock contention and DDL waits; all pending changes roll back together.
+    txn.execute_unprepared("SET LOCAL lock_timeout = '60s'; SET LOCAL statement_timeout = '120s'")
+        .await?;
+    migration_lock(&txn).await?;
+    txn.execute_unprepared("CREATE TABLE IF NOT EXISTS schema_migrations(version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())").await?;
+    let applied = checked_history(&txn, migrations).await?;
     for (name, sql) in &migrations[applied.len()..] {
         tracing::info!(migration = name, "applying database migration");
         txn.execute_unprepared(sql).await?;

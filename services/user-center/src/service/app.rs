@@ -171,7 +171,14 @@ pub async fn update(
     if clear_grants {
         txn.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "DELETE FROM tenant_app_grants WHERE app_id=$1",
+            // App-wide policy changes already retire sessions and notify all clients.
+            // Advance removed pairs together without repeating either side effect.
+            "WITH removed AS (
+                DELETE FROM tenant_app_grants WHERE app_id=$1 RETURNING tenant_id,app_id
+             )
+             INSERT INTO tenant_app_epochs(tenant_id,app_id,epoch)
+             SELECT tenant_id,app_id,1 FROM removed
+             ON CONFLICT (tenant_id,app_id) DO UPDATE SET epoch=tenant_app_epochs.epoch+1",
             [id.into()],
         ))
         .await?;

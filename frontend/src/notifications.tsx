@@ -9,6 +9,7 @@ import {
 import { useRevalidator, useSearchParams } from "react-router-dom";
 import type { Delivery, ViewDataMap } from "./contracts";
 import { date } from "./api";
+import { DeliveryHistory, Resync } from "./delivery-history";
 import { DataList, ListIdentity } from "./components/data-list";
 import { Label } from "./components/label";
 import { Heading, Panel, PaginationFooter, type Actions } from "./shared";
@@ -121,6 +122,7 @@ export function Notifications({
     (row: Delivery) => (
       <Button
         size="small"
+        sx={{ whiteSpace: "nowrap" }}
         disabled={
           !row.can_retry || (queue === "notifications" && !data.enabled)
         }
@@ -129,9 +131,7 @@ export function Notifications({
             "立即重试",
             `/dashboard/${queue}/${row.id}/retry`,
             {},
-            queue === "notifications"
-              ? "立即调度原通知重试，沿用原幂等键和有效期。"
-              : undefined,
+            "立即调度原通知重试，沿用原幂等键和有效期。",
           )
         }
       >
@@ -258,35 +258,61 @@ export function Notifications({
           totalPages={data.total_pages}
         />
       </Panel>
-      <Panel title={t("应用注销通知（最近 100 条）")}>
-        <DataList
-          label={t("应用注销通知（最近 100 条）")}
-          rows={data.logout_rows ?? []}
-          rowKey={(row) => row.id}
-          columns={[
-            {
-              label: t("客户端"),
-              render: (row) => <ListIdentity name={row.identifier} />,
-            },
-            ...clientColumns,
-          ]}
-          actions={retry("logout-deliveries")}
-        />
-      </Panel>
-      <Panel title={t("账户同步通知（最近 100 条）")}>
-        <DataList
-          label={t("账户同步通知（最近 100 条）")}
-          rows={data.sync_rows ?? []}
-          rowKey={(row) => row.id}
-          columns={[
-            kindColumn,
-            { label: t("客户端"), render: (row) => row.identifier },
-            { label: t("用户 ID"), render: (row) => row.user_id },
-            ...clientColumns,
-          ]}
-          actions={retry("account-sync-deliveries")}
-        />
-      </Panel>
+      {data.layout.admin_access?.super_admin && (
+        <>
+          {!data.delivery_governance && (
+            <Alert severity="info" sx={{ mb: 2 }}>
+              {t("升级服务端后可检索完整投递历史并重新同步当前状态。")}
+            </Alert>
+          )}
+          <DeliveryHistory
+            queue="logout"
+            data={data}
+            legacy={data.logout_rows}
+            statuses={statuses}
+          >
+            {(rows, label) => (
+              <DataList
+                label={label}
+                rows={rows}
+                rowKey={(row) => row.id}
+                columns={[
+                  {
+                    label: t("客户端"),
+                    render: (row) => (
+                      <ListIdentity name={row.identifier} secondary={row.id} />
+                    ),
+                  },
+                  ...clientColumns,
+                ]}
+                actions={retry("logout-deliveries")}
+              />
+            )}
+          </DeliveryHistory>
+          <DeliveryHistory
+            queue="account-sync"
+            data={data}
+            legacy={data.sync_rows}
+            statuses={statuses}
+          >
+            {(rows, label) => (
+              <DataList
+                label={label}
+                rows={rows}
+                rowKey={(row) => row.id}
+                columns={[
+                  kindColumn,
+                  { label: t("客户端"), render: (row) => row.identifier },
+                  { label: t("用户 ID"), render: (row) => row.user_id },
+                  ...clientColumns,
+                ]}
+                actions={retry("account-sync-deliveries")}
+              />
+            )}
+          </DeliveryHistory>
+          {data.delivery_governance && <Resync data={data} ask={ask} />}
+        </>
+      )}
     </>
   );
 }

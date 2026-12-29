@@ -2,11 +2,11 @@ use sea_orm::{ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, Query
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::db::entity::authorization_codes;
+use crate::db::entity::{authorization_codes, authorization_requests};
 
-pub struct CreateParams {
+pub struct CreateParams<'a> {
     pub code_hash: String,
-    pub authorization_request_id: Option<Uuid>,
+    pub request: Option<&'a authorization_requests::Model>,
     pub user_id: Uuid,
     pub app_id: Uuid,
     pub tenant: Option<crate::service::tenant_context::TenantContext>,
@@ -22,7 +22,7 @@ pub struct CreateParams {
 
 pub async fn create<C>(
     db: &C,
-    params: CreateParams,
+    params: CreateParams<'_>,
 ) -> Result<authorization_codes::Model, sea_orm::DbErr>
 where
     C: ConnectionTrait,
@@ -34,7 +34,11 @@ where
     let model = authorization_codes::ActiveModel {
         id: Set(Uuid::now_v7()),
         code_hash: Set(params.code_hash),
-        authorization_request_id: Set(params.authorization_request_id),
+        authorization_request_id: Set(params.request.map(|r| r.id)),
+        diagnostic_request_id: Set(params
+            .request
+            .filter(|r| r.diagnostic_session_id.is_some())
+            .map(|r| r.id)),
         user_id: Set(params.user_id),
         app_id: Set(params.app_id),
         tenant_id: Set(params.tenant.as_ref().map(|c| c.tenant_id)),

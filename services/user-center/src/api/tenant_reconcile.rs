@@ -52,7 +52,8 @@ FROM (
     SELECT h.tenant_id, h.user_id AS sub, t.name AS tenant_name,
            m.role AS membership_role, t.kind AS tenant_kind,
            t.status AS tenant_status, m.status AS membership_status,
-           t.auth_version AS tenant_version, m.auth_version AS membership_version,
+           pero_tenant_version(t.auth_version,e.epoch) AS tenant_version,
+           m.auth_version AS membership_version,
            (u.status='active' AND u.deleted_at IS NULL) AS user_active,
            (app.status='active'
             AND (app.tenant_mode='both' OR app.tenant_mode=t.kind)
@@ -69,6 +70,7 @@ FROM (
     JOIN users u ON u.id=h.user_id
     JOIN effective_user_app_access a ON a.user_id=h.user_id AND a.app_id=$1
     JOIN apps app ON app.id=$1
+    LEFT JOIN tenant_app_epochs e ON e.tenant_id=t.id AND e.app_id=app.id
     WHERE NOT app.system
 ) membership
 "#;
@@ -146,12 +148,10 @@ pub async fn memberships(
             DbBackend::Postgres,
             // Check both relationships before applying the history page limit.
             format!(
-                "WITH membership_history AS ({MEMBERSHIP_HISTORY} {cursor}
-                 AND (SELECT true FROM tenant_members m JOIN effective_user_app_access a
-                      ON a.user_id=m.user_id AND a.app_id=$1
-                      WHERE m.tenant_id=h.tenant_id AND m.user_id=h.user_id)
+                "WITH membership_history AS ({MEMBERSHIP_HISTORY} {cursor} AND ({})
                  ORDER BY tenant_id,user_id LIMIT 101)
-                 {MEMBERSHIP_SELECT} ORDER BY tenant_id,sub"
+                 {MEMBERSHIP_SELECT} ORDER BY tenant_id,sub",
+                account_sync::MEMBERSHIP_SOURCE,
             ),
             values,
         ))

@@ -171,6 +171,34 @@ pub async fn apps<C: ConnectionTrait>(db: &C, tenant: Uuid) -> Result<Vec<AppAcc
     Ok(rows)
 }
 
+#[derive(FromQueryResult, Serialize)]
+pub(crate) struct AdmissionImpact {
+    app_id: Uuid,
+    clients: i64,
+    sessions: i64,
+}
+
+// Only the super-admin detail route requests counts; owners also use apps().
+pub(crate) async fn admission_impact<C: ConnectionTrait>(
+    db: &C,
+    tenant: Uuid,
+) -> Result<Vec<AdmissionImpact>> {
+    let rows = AdmissionImpact::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT a.id AS app_id, count(DISTINCT c.id) AS clients, count(s.id) AS sessions
+         FROM apps a
+         LEFT JOIN oauth_clients c ON c.app_id=a.id AND c.purpose='user'
+         LEFT JOIN client_sessions s ON s.client_id=c.id AND s.tenant_id=$1 AND s.revoked_at IS NULL
+         WHERE NOT a.system AND a.tenant_mode IN ('organization','both')
+           AND a.organization_access='restricted'
+         GROUP BY a.id",
+        [tenant.into()],
+    ))
+    .all(db)
+    .await?;
+    Ok(rows)
+}
+
 async fn lock_organization_for_app(
     txn: &DatabaseTransaction,
     tenant: Uuid,
@@ -187,8 +215,7 @@ async fn lock_organization_for_app(
     Ok(())
 }
 
-/// The grant is organizational admission only. Changing it advances this tenant's
-/// authorization epoch so a previously revoked grant cannot revive old JWTs.
+/// Organizational admission is independent of the user's application grant.
 pub async fn set_app_grant(
     db: &DatabaseConnection,
     actor: &super::permissions::Actor,
@@ -228,34 +255,12 @@ async fn set_app_grant_locked(
     app: Uuid,
     allow: bool,
 ) -> Result<()> {
-    let changed =
-        if allow {
-            txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-            "INSERT INTO tenant_app_grants(tenant_id,app_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
-            [tenant.into(),app.into()])).await?.rows_affected()
-        } else {
-            txn.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM tenant_app_grants WHERE tenant_id=$1 AND app_id=$2",
-                [tenant.into(), app.into()],
-            ))
-            .await?
-            .rows_affected()
-        };
-    if changed > 0 {
-        txn.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE tenants SET auth_version=auth_version+1,updated_at=now() WHERE id=$1",
-            [tenant.into()],
-        ))
-        .await?;
-        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-            "UPDATE refresh_tokens SET revoked_at=now(),revoke_reason='tenant_app_admission_changed' WHERE tenant_id=$1 AND app_id=$2 AND revoked_at IS NULL",
-            [tenant.into(),app.into()])).await?;
-        txn.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-            "DELETE FROM authorization_codes WHERE tenant_id=$1 AND app_id=$2 AND consumed_at IS NULL",
-            [tenant.into(),app.into()])).await?;
-    }
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pero_change_tenant_app_grant($1,$2,$3)",
+        [tenant.into(), app.into(), allow.into()],
+    ))
+    .await?;
     Ok(())
 }
 

@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let expiry_handle = user_center::task::access_expiry::start(state.clone());
     let delivery_handle = user_center::service::notify::start_delivery_task(state.clone());
     let sync_handle = user_center::service::account_sync::start(state.clone());
+    let resync_handle = user_center::service::resync::start(state.db.clone());
     let logout_handle = user_center::service::backchannel::start(state.clone());
     let app = router::build(state);
 
@@ -115,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(());
 
     sync_handle.abort();
+    resync_handle.abort();
     logout_handle.abort();
     expiry_handle.abort();
     delivery_handle.abort();

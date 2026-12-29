@@ -1,5 +1,7 @@
 #[path = "support/database.rs"]
 mod database;
+#[path = "support/release_acceptance.rs"]
+mod release_acceptance;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},

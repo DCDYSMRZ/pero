@@ -1,6 +1,8 @@
 use pero_api_axum::oauth::TokenSuccessBody;
 use pero_error::protocol::oauth::OAuth2ErrorCode as Code;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 
 use super::grant::GrantKind;
 use super::token_issuer::TokenIssuer;
@@ -15,12 +17,43 @@ pub(super) struct UserGrant<'a> {
     pub code: Option<(&'a crate::db::entity::authorization_codes::Model, &'a str)>,
     pub admission: crate::service::app_session::Admission,
 }
+
+enum CodeResult {
+    Tokens(TokenSuccessBody),
+    Diagnostic(bool),
+}
+
 impl TokenService<'_> {
     pub(super) async fn handle_authorization_code(
         &self,
         form: &TokenRequest,
         client: &oc::Model,
     ) -> TokenEndpointResult {
+        match self.exchange_code(form, client, None).await? {
+            CodeResult::Tokens(body) => Ok(body),
+            CodeResult::Diagnostic(_) => Err(Error::error(Code::ServerError)),
+        }
+    }
+
+    pub(crate) async fn diagnose(
+        &self,
+        form: &TokenRequest,
+        source: &str,
+        flow: &crate::cache::key::IntegrationTestValue,
+    ) -> Result<bool, Error> {
+        let client = self.authenticate_endpoint(form, source, 60).await?;
+        match self.exchange_code(form, &client, Some(flow)).await? {
+            CodeResult::Diagnostic(valid) => Ok(valid),
+            CodeResult::Tokens(_) => Err(Error::error(Code::ServerError)),
+        }
+    }
+
+    async fn exchange_code(
+        &self,
+        form: &TokenRequest,
+        client: &oc::Model,
+        diagnostic: Option<&crate::cache::key::IntegrationTestValue>,
+    ) -> Result<CodeResult, Error> {
         use crate::db::entity::authorization_codes as ac;
 
         let code = form
@@ -80,6 +113,13 @@ impl TokenService<'_> {
             return Err(Error::invalid_grant("PKCE verification failed"));
         }
 
+        // A diagnostic code never authorizes a public exchange or replay revocation.
+        match (auth_code.diagnostic_request_id, diagnostic) {
+            (None, None) => {}
+            (Some(id), Some(flow)) if flow.live_binding().is_some_and(|b| b.request_id == id) => {}
+            _ => return Err(Error::error(Code::InvalidGrant)),
+        }
+
         // Only a replay with the correct client, redirect URI and PKCE proof may revoke
         // the affected authorization session.
         if auth_code.consumed_at.is_some() {
@@ -93,7 +133,8 @@ impl TokenService<'_> {
                     auth_code.tenant_version,
                     auth_code.tenant_member_version,
                 )
-                .await;
+                .await
+                .map(CodeResult::Tokens);
         }
 
         let tenant = locked
@@ -120,14 +161,42 @@ impl TokenService<'_> {
                 takeover_allowed: auth_code.takeover_allowed,
             },
         };
-        let (body, _) = self
-            .issue_user_tokens(&txn, client, grant, &locked.access, &locked.session)
-            .await?;
+        let result = if let Some(flow) = diagnostic {
+            let unavailable = |_| Error::error(Code::ServerError);
+            // Admission may reuse a real SID or evict another device. Verify online
+            // in the same savepoint and discard issuance, including logout events.
+            let probe = txn.begin().await.map_err(unavailable)?;
+            let (tokens, _) = self
+                .issue_user_tokens(&probe, client, grant, &locked.access, &locked.session)
+                .await?;
+            let valid = crate::service::integration::verify(
+                &probe, self.state, client, flow, &tokens, code,
+            )
+            .await
+            .map_err(unavailable)?;
+            probe.rollback().await.map_err(unavailable)?;
+            // The grant is still locked. Never link the spent code to a business SID.
+            ac::Entity::update_many()
+                .set(ac::ActiveModel {
+                    consumed_at: Set(Some(time::OffsetDateTime::now_utc())),
+                    ..Default::default()
+                })
+                .filter(ac::Column::Id.eq(auth_code.id))
+                .exec(&txn)
+                .await
+                .map_err(unavailable)?;
+            CodeResult::Diagnostic(valid)
+        } else {
+            let (body, _) = self
+                .issue_user_tokens(&txn, client, grant, &locked.access, &locked.session)
+                .await?;
+            CodeResult::Tokens(body)
+        };
         txn.commit().await.map_err(|error| {
             tracing::error!(%error, "Auth code token transaction commit failed");
             Error::error(Code::ServerError)
         })?;
-        Ok(body)
+        Ok(result)
     }
 
     pub(super) async fn issue_user_tokens<C: ConnectionTrait>(

@@ -252,6 +252,7 @@ pub fn start_delivery_task(state: AppState) -> tokio::task::JoinHandle<()> {
                 if let Err(error) = warn_backlog(&state.db).await {
                     tracing::error!(%error, "Notification backlog check failed");
                 }
+                super::delivery::Queue::monitor(&state.db).await;
             }
         };
         tokio::join!(delivery, monitor);
@@ -264,7 +265,7 @@ pub(crate) async fn deliver_batch(state: &AppState) {
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "Expired notifications could not be removed"),
     }
-    super::delivery::batch(state, "notification", async |state| {
+    super::delivery::batch(state, "notification", 4, async |state| {
         deliver_one(&state).await
     })
     .await;

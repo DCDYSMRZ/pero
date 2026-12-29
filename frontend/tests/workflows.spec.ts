@@ -67,6 +67,67 @@ const layout = {
 };
 const base = { layout, csrf_token: "csrf-test" };
 
+for (const action of ["批准", "开通", "撤销", "旧服务"]) {
+  test(`organization admission confirmation: ${action}`, async ({ page }) => {
+    const path = "/dashboard/tenants/team";
+    await mock(page, {
+      [path]: {
+        view: "TenantAdminDetailView",
+        data: {
+          ...base,
+          tenant: {
+            id: "team",
+            name: "北方组织",
+            members: 8,
+            max_members: 100,
+            status: "active",
+          },
+          members: { rows: [], total: 0, page: 1, total_pages: 0, q: "" },
+          apps: [
+            {
+              id: "a",
+              name: "财务系统",
+              code: "finance",
+              status: "active",
+              organization_access: "restricted",
+              granted: action === "撤销",
+              request_status: action === "批准" ? "pending" : null,
+              request_id: "r",
+            },
+          ],
+          admission_impact:
+            action === "旧服务"
+              ? undefined
+              : [
+                  {
+                    app_id: "a",
+                    clients: 3,
+                    sessions: action === "撤销" ? 17 : 0,
+                  },
+                ],
+        },
+      },
+    });
+    await page.goto(path);
+    await page
+      .getByRole("button", {
+        name: action === "旧服务" ? "开通" : action,
+        exact: true,
+      })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText("北方组织");
+    await expect(dialog).toContainText("财务系统");
+    await expect(dialog).toContainText(
+      action === "旧服务" ? "升级" : "3 个客户端",
+    );
+    if (action === "撤销")
+      await expect(dialog).toContainText("17 个客户端会话");
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+  });
+}
+
 test("editing a user's phone separates the saved number and submits the updated local number", async ({
   page,
 }) => {

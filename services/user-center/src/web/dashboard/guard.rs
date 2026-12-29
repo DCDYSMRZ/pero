@@ -77,8 +77,11 @@ pub async fn require_admin_middleware(
         };
         crate::web::account::mfa::redirect_to(path, &target).into_response()
     };
-    // The approval summary is polled in the background and must not extend idle sessions.
-    let record_activity = req.uri().path() != super::approvals::SUMMARY_PATH;
+    // Background polls must not keep an unattended dashboard signed in.
+    let record_activity = !matches!(
+        req.uri().path(),
+        super::approvals::SUMMARY_PATH | super::RESYNC_PREVIEW_PATH
+    );
     let account = match req.extensions_mut().remove::<BrowserAccount>() {
         Some(account) => account.primary(&state, record_activity).await,
         None => crate::web::session::extract_account(&state, &jar, record_activity).await,
@@ -212,6 +215,10 @@ fn policy(path: &str, read: bool) -> Option<Policy> {
         | ("/dashboard/apps/{id}/integration", _)
         | ("/dashboard/users/{id}/security", _)
         | ("/dashboard/clients/{id}/account-sync", false)
+        | ("/dashboard/logout-deliveries", true)
+        | ("/dashboard/account-sync-deliveries", true)
+        | (super::RESYNC_PREVIEW_PATH, true)
+        | ("/dashboard/clients/{id}/resync", false)
         | ("/dashboard/account-sync-deliveries/{id}/retry", false)
         | ("/dashboard/logout-deliveries/{id}/retry", false)
         | ("/dashboard/providers/new", _)
