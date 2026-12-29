@@ -10,7 +10,7 @@ use crate::db::entity::users;
 use crate::state::app::AppState;
 use crate::state::session::SsoSession;
 use crate::web::dashboard::dto::DashboardLayout;
-use crate::web::session::extract_account;
+use crate::web::session::BrowserAccount;
 
 #[derive(Clone)]
 pub struct AdminContext {
@@ -79,7 +79,11 @@ pub async fn require_admin_middleware(
     };
     // The approval summary is polled in the background and must not extend idle sessions.
     let record_activity = req.uri().path() != super::approvals::SUMMARY_PATH;
-    let (session, user) = match extract_account(&state, &jar, record_activity).await {
+    let account = match req.extensions_mut().remove::<BrowserAccount>() {
+        Some(account) => account.primary(&state, record_activity).await,
+        None => crate::web::session::extract_account(&state, &jar, record_activity).await,
+    };
+    let (session, user) = match account {
         Ok(Some(s)) => s,
         Ok(None) => return challenge("/account/login", &req),
         Err(status) => return status.into_response(),
@@ -92,21 +96,26 @@ pub async fn require_admin_middleware(
         }
         Err(e) => return crate::web::util::management_response(Err(e)),
     };
-    match crate::service::security::mfa_enabled(&state.db, user.id).await {
-        Ok(true) => {}
-        Ok(false) => return challenge("/account/security", &req),
-        Err(e) => return crate::web::util::dependency_error(e),
-    }
-    use sea_orm::{ColumnTrait, QueryFilter};
-    let assurance = crate::db::helper::session::active_query(
+    // Read enrollment and proof together. Admins always need a verified
+    // factor, even when their ordinary application allows primary login.
+    use crate::db::entity::sso_sessions::Column;
+    use sea_orm::{ColumnTrait, QueryFilter, QuerySelect, sea_query::Expr};
+    let assurance = crate::db::helper::session::primary_query(
         time::OffsetDateTime::now_utc(),
         state.config.sso.session_idle_ttl_seconds,
     )
-    .filter(crate::db::entity::sso_sessions::Column::Id.eq(session.id))
+    .filter(Column::Id.eq(session.id))
+    .select_only()
+    .column(Column::MfaVerifiedAt)
+    .expr(Expr::cust(
+        "EXISTS (SELECT 1 FROM user_mfa WHERE user_id=sso_sessions.user_id AND enabled)",
+    ))
+    .into_tuple::<(Option<time::OffsetDateTime>, bool)>()
     .one(&state.db)
     .await;
     match assurance {
-        Ok(Some(s)) if s.mfa_verified_at.is_some() => {}
+        Ok(Some((_, false))) => return challenge("/account/security", &req),
+        Ok(Some((Some(_), true))) => {}
         Ok(_) => return challenge("/sso/mfa", &req),
         Err(e) => return crate::web::util::dependency_error(e),
     }

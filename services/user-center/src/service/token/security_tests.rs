@@ -359,6 +359,80 @@ async fn formatted_identifiers_keep_their_database_identity() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
+async fn grants_must_belong_to_the_authenticated_clients_app() {
+    let fixture = SecurityFixture::new().await;
+    let db = &fixture.state.db;
+    let client = oauth_clients::Entity::find_by_id(fixture.client)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = Uuid::now_v7();
+    sql(
+        db,
+        "INSERT INTO apps(id,code,name) VALUES ($1,$2,'Other')",
+        vec![other.into(), other.to_string().into()],
+    )
+    .await;
+    sql(
+        db,
+        "INSERT INTO user_app_access(user_id,app_id) VALUES ($1,$2)",
+        vec![fixture.user.into(), other.into()],
+    )
+    .await;
+    let session = database::account_session(&fixture.state, fixture.user).await;
+    let raw = pero_utils::crypto::generate_token();
+    let values = vec![
+        pero_utils::crypto::sha256_hex(&raw).into(),
+        fixture.user.into(),
+        other.into(),
+        client.id.into(),
+        session.id.into(),
+    ];
+    sql(db, "INSERT INTO authorization_codes(code_hash,user_id,app_id,client_id,session_id,redirect_uri,scopes,expires_at)
+             VALUES($1,$2,$3,$4,$5,'https://client.example.test/callback',ARRAY['openid'],now()+interval '5 minutes')",
+        values.clone()).await;
+    sql(db, "INSERT INTO refresh_tokens(token_hash,user_id,app_id,client_id,session_id,scopes,expires_at)
+             VALUES($1,$2,$3,$4,$5,ARRAY['openid'],now()+interval '1 day')", values).await;
+    bind_test_grants(db, fixture.user, other).await;
+
+    let service = TokenService::new(&fixture.state);
+    let refresh = refresh_form(client.id, &raw);
+    let code = TokenRequest {
+        grant_type: "authorization_code".into(),
+        code: Some(raw),
+        redirect_uri: Some("https://client.example.test/callback".into()),
+        refresh_token: None,
+        ..refresh_form(client.id, "")
+    };
+    for result in [
+        service.handle_authorization_code(&code, &client).await,
+        service.handle_refresh_token(&refresh, &client).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(TokenEndpointError::OAuth {
+                code: OAuth2ErrorCode::InvalidGrant,
+                ..
+            })
+        ));
+    }
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT NOT EXISTS (SELECT FROM authorization_codes WHERE consumed_at IS NOT NULL)
+            AND NOT EXISTS (SELECT FROM refresh_tokens WHERE revoked_at IS NOT NULL)
+            AND NOT EXISTS (SELECT FROM client_sessions WHERE revoked_at IS NOT NULL) AS untouched",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.try_get::<bool>("", "untouched").unwrap());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PERO_TEST_DATABASE_URL"]
 async fn refresh_downscoping() {
     let fixture = SecurityFixture::new().await;
     let state = fixture.state.clone();
@@ -1158,6 +1232,13 @@ async fn signing_key_rotation() {
                 .unwrap()
                 .is_some(),
             retains_old_key
+        );
+        assert_eq!(
+            crate::db::helper::signing_key::verification_public_key(&db, "old")
+                .await
+                .unwrap()
+                .as_deref(),
+            retains_old_key.then_some(previous.public_key_pem.as_str())
         );
         assert!(
             crate::db::helper::signing_key::logout_hint_public_key(&db, "old")

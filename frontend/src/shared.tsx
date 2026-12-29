@@ -1,9 +1,7 @@
-import {
-  ArrowBackRounded,
-  CheckRounded,
-  ContentCopyRounded,
-  SearchRounded,
-} from "@mui/icons-material";
+import ArrowBackRounded from "@mui/icons-material/ArrowBackRounded";
+import CheckRounded from "@mui/icons-material/CheckRounded";
+import ContentCopyRounded from "@mui/icons-material/ContentCopyRounded";
+import SearchRounded from "@mui/icons-material/SearchRounded";
 import {
   Box,
   Button,

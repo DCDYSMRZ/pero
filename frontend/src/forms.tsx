@@ -1,9 +1,7 @@
-import {
-  ExpandMoreRounded,
-  SearchRounded,
-  Visibility,
-  VisibilityOff,
-} from "@mui/icons-material";
+import ExpandMoreRounded from "@mui/icons-material/ExpandMoreRounded";
+import SearchRounded from "@mui/icons-material/SearchRounded";
+import Visibility from "@mui/icons-material/Visibility";
+import VisibilityOff from "@mui/icons-material/VisibilityOff";
 import {
   Accordion,
   AccordionSummary,

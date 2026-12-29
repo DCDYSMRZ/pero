@@ -1,4 +1,4 @@
-import { RefreshRounded } from "@mui/icons-material";
+import RefreshRounded from "@mui/icons-material/RefreshRounded";
 import {
   Alert,
   Button,
@@ -41,6 +41,7 @@ import type { Actions } from "./shared";
 function documentNavigation(url: URL) {
   return (
     url.origin !== window.location.origin ||
+    url.pathname.startsWith("//") ||
     url.pathname.startsWith("/oauth2") ||
     (url.pathname.includes("/social/") && !url.pathname.endsWith("/link"))
   );

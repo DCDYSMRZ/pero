@@ -14,7 +14,7 @@ pub(super) struct ReauthenticationRequired;
 pub async fn gate(
     State(state): State<AppState>,
     jar: CookieJar,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
@@ -26,11 +26,11 @@ pub async fn gate(
     } else {
         None
     };
-    let session = match crate::web::session::extract_browser_session(&state, &jar).await {
+    let account = match crate::web::session::extract_browser_account(&state, &jar).await {
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    if let Some(s) = session {
+    if let Some((s, _)) = &account {
         let security = matches!(
             path,
             "/account/security"
@@ -70,7 +70,7 @@ pub async fn gate(
             && !primary_login
             && path != "/account/profile/verify-contact"
         {
-            match mfa::pending_session_target(&state, &s).await {
+            match mfa::pending_session_target(&state, s).await {
                 Ok(Some(challenge)) => {
                     let target = account_return_to(req.method(), req.uri(), req.headers());
                     return mfa::redirect_to(challenge, &target).into_response();
@@ -81,10 +81,14 @@ pub async fn gate(
         }
         if let Some(target) = &reauth_target
             && !sec::RecentAuthPolicy::from(&state.config.sso)
-                .allows_sensitive(&s, time::OffsetDateTime::now_utc())
+                .allows_sensitive(s, time::OffsetDateTime::now_utc())
         {
             return mfa::redirect_to("/account/reauth", target).into_response();
         }
+    }
+    if req.method() == Method::GET {
+        req.extensions_mut()
+            .insert(super::session::BrowserAccount(account));
     }
     let mut response = next.run(req).await;
     if let Some(target) = reauth_target

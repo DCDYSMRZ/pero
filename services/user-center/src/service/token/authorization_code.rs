@@ -1,16 +1,13 @@
 use pero_api_axum::oauth::TokenSuccessBody;
-use pero_error::protocol::oauth::OAuth2ErrorCode;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait,
-};
+use pero_error::protocol::oauth::OAuth2ErrorCode as Code;
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 
+use super::grant::GrantKind;
 use super::token_issuer::TokenIssuer;
-use super::{TokenEndpointError, TokenEndpointResult, TokenRequest, TokenService};
+use super::{TokenEndpointError as Error, TokenEndpointResult, TokenRequest, TokenService};
 use crate::db::entity::oauth_clients as oc;
-use crate::service::access::GrantAccess;
-
 use crate::db::helper::signing_key::require_active_signing_key;
+use crate::service::access::GrantAccess;
 
 pub(super) struct UserGrant<'a> {
     pub tenant: Option<&'a crate::service::tenant_context::TenantContext>,
@@ -26,115 +23,45 @@ impl TokenService<'_> {
     ) -> TokenEndpointResult {
         use crate::db::entity::authorization_codes as ac;
 
-        let code = match &form.code {
-            Some(c) => c,
-            None => {
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::InvalidRequest,
-                    "code is required",
-                ));
-            }
-        };
-        let redirect_uri = match &form.redirect_uri {
-            Some(r) => r,
-            None => {
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::InvalidRequest,
-                    "redirect_uri is required",
-                ));
-            }
-        };
-
+        let code = form
+            .code
+            .as_deref()
+            .ok_or_else(|| Error::error_desc(Code::InvalidRequest, "code is required"))?;
+        let redirect_uri = form
+            .redirect_uri
+            .as_deref()
+            .ok_or_else(|| Error::error_desc(Code::InvalidRequest, "redirect_uri is required"))?;
         let code_hash = pero_utils::crypto::sha256_hex(code);
-        let txn = match self.state.db.begin().await {
-            Ok(txn) => txn,
-            Err(e) => {
-                tracing::error!("Auth code token transaction begin: {e}");
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-            }
-        };
-
-        self.revalidate_grant(&txn, client, form.client_secret.as_deref())
+        let (txn, locked) = self
+            .lock_grant(
+                client,
+                form.client_secret.as_deref(),
+                GrantKind::AuthorizationCode,
+                &code_hash,
+            )
             .await?;
 
-        let owner = ac::Entity::find()
-            .filter(ac::Column::CodeHash.eq(&code_hash))
-            .filter(ac::Column::ClientId.eq(client.id))
-            .select_only()
-            .column(ac::Column::UserId)
-            .column(ac::Column::AppId)
-            .column(ac::Column::SessionId)
-            .column(ac::Column::TenantId)
-            .into_tuple::<(uuid::Uuid, uuid::Uuid, uuid::Uuid, Option<uuid::Uuid>)>()
-            .one(&txn)
-            .await;
-        let (user_id, app_id, session_id, tenant_id) = match owner {
-            Ok(Some(owner)) => owner,
-            Ok(None) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-            Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-        };
-        let access = match crate::service::access::lock_grant_access(&txn, user_id, app_id).await {
-            Ok(Some(access)) => access,
-            Ok(None) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-            Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-        };
-
-        // Lock the session before the grant row: logout updates the session first,
-        // then revokes refresh tokens and queues backchannel notifications.
-        let active_session = match crate::db::helper::session::app_query(
-            time::OffsetDateTime::now_utc(),
-            self.state.config.sso.session_idle_ttl_seconds,
-            client.app_id,
-        )
-        .filter(crate::db::entity::sso_sessions::Column::Id.eq(session_id))
-        .filter(crate::db::entity::sso_sessions::Column::UserId.eq(user_id))
-        .lock_shared()
-        .one(&txn)
-        .await
-        {
-            Ok(Some(session)) => session,
-            Ok(None) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-            Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-        };
-
-        match crate::service::tenant_context::lock_context(&txn, user_id, tenant_id).await {
-            Ok(true) => {}
-            Ok(false) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-            Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-        }
-        if crate::service::app_session::lock_devices(&txn, user_id, app_id, None)
-            .await
-            .is_err()
-        {
-            return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-        }
-
-        let auth_code = match ac::Entity::find()
+        let auth_code = ac::Entity::find()
             .filter(ac::Column::CodeHash.eq(&code_hash))
             .filter(ac::Column::ClientId.eq(client.id))
             .filter(ac::Column::RedirectUri.eq(redirect_uri))
             .lock_exclusive()
             .one(&txn)
             .await
-        {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::InvalidGrant,
-                    "Authorization code not found or expired",
-                ));
-            }
-            Err(e) => {
-                tracing::error!("Auth code lookup: {e}");
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-            }
-        };
+            .map_err(|error| {
+                tracing::error!(%error, "Authorization code lookup failed");
+                Error::error(Code::ServerError)
+            })?
+            .ok_or_else(|| Error::invalid_grant("Authorization code not found or expired"))?;
 
+        locked.check_owner(
+            auth_code.user_id,
+            auth_code.app_id,
+            auth_code.session_id,
+            auth_code.tenant_id,
+        )?;
         if auth_code.expires_at <= time::OffsetDateTime::now_utc() {
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "Authorization code expired",
-            ));
+            return Err(Error::invalid_grant("Authorization code expired"));
         }
 
         let pkce_valid = match (
@@ -150,128 +77,41 @@ impl TokenService<'_> {
             _ => false,
         };
         if !pkce_valid {
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "PKCE verification failed",
-            ));
+            return Err(Error::invalid_grant("PKCE verification failed"));
         }
 
         // Only a replay with the correct client, redirect URI and PKCE proof may revoke
         // the affected authorization session.
         if auth_code.consumed_at.is_some() {
-            let Some(sid) = auth_code.client_session_id else {
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant));
-            };
-            match crate::service::app_session::sso_for_client(
+            let sid = locked
+                .client_session(&txn, auth_code.client_session_id)
+                .await?;
+            return locked
+                .revoke_replay(
+                    txn,
+                    sid,
+                    auth_code.tenant_version,
+                    auth_code.tenant_member_version,
+                )
+                .await;
+        }
+
+        let tenant = locked
+            .tenant(
                 &txn,
-                sid,
-                auth_code.user_id,
-                client.id,
-                client.app_id,
-                auth_code.tenant_id,
-            )
-            .await
-            {
-                Ok(Some(id)) if id == session_id => {}
-                Ok(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-                Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-            }
-            // A consumed code from a withdrawn tenant grant cannot revoke SSO.
-            match crate::service::tenant_context::grant_context_is_current(
-                &txn,
-                auth_code.user_id,
-                auth_code.app_id,
-                auth_code.tenant_id,
                 auth_code.tenant_version,
                 auth_code.tenant_member_version,
             )
-            .await
-            {
-                Ok(true) => {}
-                Ok(false) => return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant)),
-                Err(_) => return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError)),
-            }
-            if let Err(error) = crate::service::app_session::revoke_client(
-                &txn,
-                sid,
-                auth_code.user_id,
-                client.id,
-                "authorization_code_reuse",
-            )
-            .await
-            {
-                tracing::error!(%error, "Authorization code replay revocation failed");
-                return Err(TokenEndpointError::error(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                ));
-            }
-            if let Err(error) = txn.commit().await {
-                tracing::error!(%error, "Authorization code replay commit failed");
-                return Err(TokenEndpointError::error(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                ));
-            }
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "Authorization code already used",
-            ));
-        }
-
-        let body = self
-            .issue_tokens_from_auth_code(&txn, client, &auth_code, code, &access, &active_session)
             .await?;
-
-        if let Err(e) = txn.commit().await {
-            tracing::error!("Auth code token transaction commit: {e}");
-            return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-        }
-
-        Ok(body)
-    }
-
-    async fn issue_tokens_from_auth_code<C>(
-        &self,
-        db: &C,
-        client: &oc::Model,
-        auth_code: &crate::db::entity::authorization_codes::Model,
-        raw_code: &str,
-        access: &GrantAccess,
-        active_session: &crate::db::entity::sso_sessions::Model,
-    ) -> TokenEndpointResult
-    where
-        C: ConnectionTrait,
-    {
-        let user = &access.user;
-
-        let tenant = if let Some(id) = auth_code.tenant_id {
-            let ctx = crate::service::tenant_context::active(db, user.id, client.app_id, id)
-                .await
-                .map_err(|_| TokenEndpointError::error(OAuth2ErrorCode::ServerError))?
-                .ok_or(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant))?;
-            if Some(ctx.tenant_version) != auth_code.tenant_version
-                || Some(ctx.tenant_member_version) != auth_code.tenant_member_version
-            {
-                return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant));
-            }
-            Some(ctx)
-        } else {
-            None
-        };
-        if !access.app.system && tenant.is_none() {
-            return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant));
-        }
         if !crate::service::scope::allowed(&auth_code.scopes, &client.scopes)
             || !client.redirect_uris.contains(&auth_code.redirect_uri)
         {
-            return Err(TokenEndpointError::error_desc(
-                OAuth2ErrorCode::InvalidGrant,
-                "Authorization policy changed",
-            ));
+            return Err(Error::invalid_grant("Authorization policy changed"));
         }
         let grant = UserGrant {
             tenant: tenant.as_ref(),
             scopes: &auth_code.scopes,
-            code: Some((auth_code, raw_code)),
+            code: Some((&auth_code, code)),
             admission: crate::service::app_session::Admission {
                 client_id: client.id,
                 tenant_id: auth_code.tenant_id,
@@ -280,9 +120,14 @@ impl TokenService<'_> {
                 takeover_allowed: auth_code.takeover_allowed,
             },
         };
-        self.issue_user_tokens(db, client, grant, access, active_session)
-            .await
-            .map(|(tokens, _)| tokens)
+        let (body, _) = self
+            .issue_user_tokens(&txn, client, grant, &locked.access, &locked.session)
+            .await?;
+        txn.commit().await.map_err(|error| {
+            tracing::error!(%error, "Auth code token transaction commit failed");
+            Error::error(Code::ServerError)
+        })?;
+        Ok(body)
     }
 
     pub(super) async fn issue_user_tokens<C: ConnectionTrait>(
@@ -292,7 +137,7 @@ impl TokenService<'_> {
         grant: UserGrant<'_>,
         access: &GrantAccess,
         active_session: &crate::db::entity::sso_sessions::Model,
-    ) -> Result<(TokenSuccessBody, uuid::Uuid), TokenEndpointError> {
+    ) -> Result<(TokenSuccessBody, uuid::Uuid), Error> {
         let user = &access.user;
         let sso_session_id = active_session.id;
         let openid = crate::service::scope::contains(grant.scopes, "openid");
@@ -303,14 +148,9 @@ impl TokenService<'_> {
         } else {
             client.access_token_ttl_seconds
         };
-        let signing = match require_active_signing_key(db).await {
-            Ok(k) => k,
-            Err(_) => {
-                return Err(TokenEndpointError::error(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                ));
-            }
-        };
+        let signing = require_active_signing_key(db)
+            .await
+            .map_err(|_| Error::error(Code::TemporarilyUnavailable))?;
         let session_id = crate::service::app_session::admit(
             db,
             access,
@@ -321,87 +161,38 @@ impl TokenService<'_> {
         .await
         .map_err(|error| {
             tracing::error!(%error, "Application session admission failed");
-            TokenEndpointError::error(OAuth2ErrorCode::TemporarilyUnavailable)
+            Error::error(Code::TemporarilyUnavailable)
         })?
-        .ok_or(TokenEndpointError::error_desc(
-            OAuth2ErrorCode::InvalidGrant,
+        .ok_or(Error::invalid_grant(
             "Application session changed; authorize again",
         ))?;
         let scopes_str = grant.scopes.join(" ");
         let issuer = TokenIssuer::new(self.state, client, &signing, grant.tenant)?;
-        let access_token = match issuer.issue_access_token(
-            user.id,
-            &scopes_str,
-            Some(session_id),
-            access.token_version,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("AT sign: {e}");
-                return Err(TokenEndpointError::error(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                ));
-            }
+        let signing_error = |error: jsonwebtoken::errors::Error| {
+            tracing::error!(%error, "Token signing failed");
+            Error::error(Code::TemporarilyUnavailable)
+        };
+        let access_token = issuer
+            .issue_access_token(user.id, &scopes_str, Some(session_id), access.token_version)
+            .map_err(signing_error)?;
+        let id_token = if openid {
+            let claims = super::token_issuer::AuthorizationCodeClaims {
+                nonce: grant.code.and_then(|(auth, _)| auth.nonce.as_deref()),
+                access_token: &access_token,
+                authorization_code: grant.code.map(|(_, raw)| raw),
+            };
+            Some(
+                issuer
+                    .issue_id_token(user, grant.scopes, active_session, session_id, claims)
+                    .map_err(signing_error)?,
+            )
+        } else {
+            None
         };
 
-        let mut id_token = None;
-        if openid {
-            id_token = match issuer.issue_id_token(
-                user,
-                grant.scopes,
-                active_session,
-                session_id,
-                super::token_issuer::AuthorizationCodeClaims {
-                    nonce: grant.code.map(|(a, _)| a).and_then(|a| a.nonce.as_deref()),
-                    access_token: &access_token,
-                    authorization_code: grant.code.map(|(_, raw)| raw),
-                },
-            ) {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    tracing::error!("ID sign: {e}");
-                    return Err(TokenEndpointError::error(
-                        OAuth2ErrorCode::TemporarilyUnavailable,
-                    ));
-                }
-            };
-        }
-
-        let mut refresh_token = None;
-        let mut refresh_model = None;
-        if client
-            .grant_types
-            .iter()
-            .any(|grant| grant == "refresh_token")
-        {
-            let rt_raw = pero_utils::crypto::generate_token();
-            let rt_hash = pero_utils::crypto::sha256_hex(&rt_raw);
-            let now = time::OffsetDateTime::now_utc();
-
-            let rt_model = crate::db::entity::refresh_tokens::ActiveModel {
-                id: Set(uuid::Uuid::now_v7()),
-                token_hash: Set(rt_hash),
-                user_id: Set(user.id),
-                app_id: Set(client.app_id),
-                tenant_id: Set(grant.tenant.map(|c| c.tenant_id)),
-                tenant_version: Set(grant.tenant.map(|c| c.tenant_version)),
-                tenant_member_version: Set(grant.tenant.map(|c| c.tenant_member_version)),
-                client_id: Set(client.id),
-                session_id: Set(sso_session_id),
-                client_session_id: Set(Some(session_id)),
-                scopes: Set(grant.scopes.to_vec()),
-                created_at: Set(now),
-                expires_at: Set(issuer.refresh_expires_at()),
-                revoked_at: Set(None),
-                revoke_reason: Set(None),
-            };
-            refresh_model = Some(rt_model);
-            refresh_token = Some(rt_raw);
-        }
-
+        let now = time::OffsetDateTime::now_utc();
         if let Some((auth_code, _)) = grant.code {
-            let now = time::OffsetDateTime::now_utc();
-            match crate::db::helper::auth_code::consume_if_valid(
+            let consumed = crate::db::helper::auth_code::consume_if_valid(
                 db,
                 auth_code.id,
                 client.id,
@@ -410,32 +201,31 @@ impl TokenService<'_> {
                 session_id,
             )
             .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(TokenEndpointError::error_desc(
-                        OAuth2ErrorCode::InvalidGrant,
-                        "Authorization code already used",
-                    ));
-                }
-                Err(e) => {
-                    tracing::error!("Auth code consume: {e}");
-                    return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-                }
+            .map_err(|error| {
+                tracing::error!(%error, "Authorization code consumption failed");
+                Error::error(Code::ServerError)
+            })?;
+            if !consumed {
+                return Err(Error::invalid_grant("Authorization code already used"));
             }
         }
-        if let Some(rt_model) = refresh_model
-            && let Err(e) = rt_model.insert(db).await
+        let refresh_token = if client
+            .grant_types
+            .iter()
+            .any(|grant| grant == "refresh_token")
         {
-            tracing::error!("RT insert: {e}");
-            return Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError));
-        }
+            Some(
+                issuer
+                    .issue_refresh_token(db, active_session, session_id, grant.scopes, now)
+                    .await?,
+            )
+        } else {
+            None
+        };
 
         if let Err(e) = signing.record_issuance(db, i64::from(ttl)).await {
             tracing::error!("Signing key issuance: {e}");
-            return Err(TokenEndpointError::error(
-                OAuth2ErrorCode::TemporarilyUnavailable,
-            ));
+            return Err(Error::error(Code::TemporarilyUnavailable));
         }
 
         Ok((

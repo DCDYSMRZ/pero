@@ -93,9 +93,19 @@ pub async fn list(
     )
 }
 
-pub async fn summary(State(state): State<AppState>, jar: CookieJar) -> Response {
+pub async fn summary(state: State<AppState>, jar: CookieJar) -> Response {
+    match crate::web::session::extract_browser_account(&state, &jar).await {
+        Ok(account) => unread_count(state, crate::web::session::BrowserAccount(account)).await,
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(super) async fn unread_count(
+    State(state): State<AppState>,
+    account: crate::web::session::BrowserAccount,
+) -> Response {
     // Polling must never extend the browser session's idle lifetime.
-    let user = match crate::web::session::extract_account(&state, &jar, false).await {
+    let user = match account.primary(&state, false).await {
         Ok(Some((session, _))) => session.user_id,
         Ok(None) => return axum::http::StatusCode::UNAUTHORIZED.into_response(),
         Err(status) => return status.into_response(),

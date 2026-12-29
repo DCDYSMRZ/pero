@@ -115,14 +115,14 @@ pub(crate) async fn inspect(
     let Ok(kid) = jwt::decode_jwt_kid(token) else {
         return Ok(None);
     };
-    let Some(key) = signing_key::find_verification_key_by_kid(db, &kid).await? else {
+    let Some(key) = signing_key::verification_public_key(db, &kid).await? else {
         return Ok(None);
     };
     let Ok(c) = jwt::verify_service_token(
         token,
         issuer,
         &format!("urn:pero:app:{}", caller.app_id),
-        &key.public_key_pem,
+        &key,
     ) else {
         return Ok(None);
     };

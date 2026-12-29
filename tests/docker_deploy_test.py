@@ -163,6 +163,18 @@ from = "+12025550123"
         self.assertNotEqual(self.run_packager().returncode, 0)
         self.assertFalse(self.archive.exists())
 
+    def test_optimized_python_still_rejects_lossy_toml(self):
+        self.env["PYTHONOPTIMIZE"] = "1"
+        # The emitter would turn the literal dotted key into nested tables.
+        (self.config / "production.toml").write_text(
+            '[database]\nencrypt_key = { "part.one" = "private-fixture" }\n'
+        )
+        result = self.run_packager()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TOML serialization", result.stderr)
+        self.assertNotIn("private-fixture", result.stdout + result.stderr)
+        self.assertFalse(self.archive.exists())
+
     def test_frontend_static_override_survives_packaging(self):
         path = self.config / "production.toml"
         path.write_text(

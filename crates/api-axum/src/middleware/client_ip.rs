@@ -8,7 +8,7 @@ use axum::{
     extract::ConnectInfo,
     http::{HeaderMap, Request, Response},
 };
-use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
+use ipnetwork::IpNetwork;
 use pero_config::blocks::ClientIpHeader;
 use tower::{Layer, Service};
 
@@ -72,20 +72,17 @@ fn resolve_client_ip<B>(
     trusted_proxies: &[IpNetwork],
     header: ClientIpHeader,
 ) -> Option<IpNetwork> {
-    let socket_ip = request
+    let peer = request
         .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect_info| connect_info.0.ip());
-
-    let resolved_ip = match socket_ip {
-        Some(ip) if is_trusted_proxy(ip, trusted_proxies) => {
-            extract_from_forwarded_headers(request.headers(), trusted_proxies, header).or(Some(ip))
-        }
-        Some(ip) => Some(ip),
-        None => None,
+        .get::<ConnectInfo<SocketAddr>>()?
+        .0
+        .ip();
+    let ip = if is_trusted_proxy(peer, trusted_proxies) {
+        extract_from_forwarded_headers(request.headers(), trusted_proxies, header).unwrap_or(peer)
+    } else {
+        peer
     };
-
-    resolved_ip.map(ip_to_host_network)
+    Some(ip.into())
 }
 
 fn extract_from_forwarded_headers(
@@ -93,120 +90,175 @@ fn extract_from_forwarded_headers(
     trusted_proxies: &[IpNetwork],
     header: ClientIpHeader,
 ) -> Option<IpAddr> {
-    match header {
-        ClientIpHeader::Forwarded => {
-            resolve_forwarded_chain(forwarded_header_ips(headers), trusted_proxies)
+    let name = match header {
+        ClientIpHeader::XRealIp => {
+            // X-Real-IP identifies one client, never a chain.
+            let mut values = headers.get_all("x-real-ip").iter();
+            let value = values.next()?.to_str().ok()?;
+            if values.next().is_some() {
+                return None;
+            }
+            return parse_header_ip(value);
         }
-        ClientIpHeader::XForwardedFor => {
-            resolve_forwarded_chain(x_forwarded_for_ips(headers), trusted_proxies)
-        }
-        ClientIpHeader::XRealIp => x_real_ip(headers),
-    }
-}
+        ClientIpHeader::Forwarded => "forwarded",
+        ClientIpHeader::XForwardedFor => "x-forwarded-for",
+    };
 
-fn resolve_forwarded_chain(
-    ips: Vec<Option<IpAddr>>,
-    trusted_proxies: &[IpNetwork],
-) -> Option<IpAddr> {
     let mut resolved = None;
-    for ip in ips.into_iter().rev() {
-        // An unknown hop breaks the trust chain. Never walk past it into
-        // potentially client-supplied addresses.
-        let ip = ip?;
-        resolved = Some(ip);
-        if !is_trusted_proxy(ip, trusted_proxies) {
-            break;
+    for value in headers.get_all(name).iter().rev() {
+        let value = value.to_str().ok()?;
+        // Walk from the trusted peer inwards. A malformed hop ends the trust chain.
+        for element in rsplit_header(value, ',') {
+            let ip = match header {
+                ClientIpHeader::Forwarded => parse_forwarded_element(element),
+                _ => parse_header_ip(element),
+            }?;
+            if !is_trusted_proxy(ip, trusted_proxies) {
+                return Some(ip);
+            }
+            resolved = Some(ip);
         }
     }
     resolved
 }
 
-fn forwarded_header_ips(headers: &HeaderMap) -> Vec<Option<IpAddr>> {
-    let mut ips = Vec::new();
-
-    for value in headers.get_all("forwarded") {
-        let Ok(value) = value.to_str() else {
-            ips.push(None);
-            continue;
-        };
-        for element in value.split(',') {
-            let ip = element
-                .split(';')
-                .filter_map(|pair| pair.split_once('='))
-                .find(|(name, _)| name.trim().eq_ignore_ascii_case("for"))
-                .and_then(|(_, value)| parse_header_ip(value));
-            ips.push(ip);
+// RFC 7239 permits quoted extension values containing commas and semicolons.
+// An escaped quote belongs to the value and must not end the quoted string.
+fn rsplit_header(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut end = value.len();
+    value.rsplit(move |ch: char| {
+        end -= ch.len_utf8();
+        if ch == '"'
+            && value[..end]
+                .bytes()
+                .rev()
+                .take_while(|b| *b == b'\\')
+                .count()
+                .is_multiple_of(2)
+        {
+            quoted = !quoted;
         }
-    }
-
-    ips
+        !quoted && ch == separator
+    })
 }
 
-fn x_forwarded_for_ips(headers: &HeaderMap) -> Vec<Option<IpAddr>> {
-    let mut ips = Vec::new();
-
-    for value in headers.get_all("x-forwarded-for") {
-        let Ok(value) = value.to_str() else {
-            ips.push(None);
-            continue;
-        };
-        ips.extend(value.split(',').map(parse_header_ip));
+fn parse_forwarded_element(element: &str) -> Option<IpAddr> {
+    let mut fields = rsplit_header(element, ';')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("for"));
+    let (_, value) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
     }
-
-    ips
-}
-
-fn x_real_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    headers
-        .get("x-real-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_header_ip)
+    parse_header_ip(value)
 }
 
 fn parse_header_ip(raw: &str) -> Option<IpAddr> {
-    let value = raw.trim().trim_matches('"').trim();
-
-    if value.is_empty() || value.eq_ignore_ascii_case("unknown") {
-        return None;
+    let value = raw.trim();
+    let value = match value.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"')?.trim(),
+        None => value,
+    };
+    // Parse the whole value, including any port. Never ignore a suffix after ']'.
+    if let Some(ip) = value.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6);
     }
-
-    // 支持 Forwarded: for="[2001:db8::1]:1234"
-    if let Some(stripped) = value.strip_prefix('[') {
-        let end = stripped.find(']')?;
-        return stripped[..end].parse::<IpAddr>().ok();
-    }
-
-    // 普通 IPv4 / IPv6
-    if let Ok(ip) = value.parse::<IpAddr>() {
-        return Some(ip);
-    }
-
-    // 支持 192.0.2.1:1234
-    if let Ok(socket_addr) = value.parse::<SocketAddr>() {
-        return Some(socket_addr.ip());
-    }
-
-    None
+    value
+        .parse()
+        .ok()
+        .or_else(|| value.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
 }
 
 fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpNetwork]) -> bool {
     trusted_proxies.iter().any(|network| network.contains(ip))
 }
 
-fn ip_to_host_network(ip: IpAddr) -> IpNetwork {
-    match ip {
-        IpAddr::V4(ip) => Ipv4Network::new(ip, 32)
-            .expect("IPv4 host prefix length 32 must be valid")
-            .into(),
-        IpAddr::V6(ip) => Ipv6Network::new(ip, 128)
-            .expect("IPv6 host prefix length 128 must be valid")
-            .into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_extensions_do_not_introduce_forwarded_hops_or_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "forwarded",
+            r#"for=192.0.2.2;ext="a\",for=192.0.2.3;for=192.0.2.4;b",for=127.0.0.1"#
+                .parse()
+                .unwrap(),
+        );
+        let trusted = ["127.0.0.1/32".parse().unwrap()];
+        assert_eq!(
+            extract_from_forwarded_headers(&headers, &trusted, ClientIpHeader::Forwarded),
+            Some("192.0.2.2".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_preserve_address_and_port_forms_across_header_lines() {
+        let trusted = ["127.0.0.1/32".parse().unwrap()];
+        for (kind, name, first, last, expected) in [
+            (
+                ClientIpHeader::Forwarded,
+                "forwarded",
+                "for=unknown, For=\"[2001:db8::1]:443\";proto=https",
+                "for=127.0.0.1",
+                "2001:db8::1/128",
+            ),
+            (
+                ClientIpHeader::XForwardedFor,
+                "x-forwarded-for",
+                "unknown, 192.0.2.1:1234",
+                "127.0.0.1",
+                "192.0.2.1/32",
+            ),
+        ] {
+            let req = Request::builder()
+                .header(name, first)
+                .header(name, last)
+                .extension(ConnectInfo("127.0.0.1:80".parse::<SocketAddr>().unwrap()))
+                .body(())
+                .unwrap();
+            assert_eq!(
+                resolve_client_ip(&req, &trusted, kind),
+                Some(expected.parse().unwrap())
+            );
+        }
+        assert_eq!(
+            parse_header_ip("[2001:db8::2]"),
+            parse_header_ip("2001:db8::2")
+        );
+    }
+
+    #[test]
+    fn malformed_and_ambiguous_hops_cannot_supply_the_client_ip() {
+        for value in [
+            "[::1]junk",
+            "[::1]:70000",
+            "\"192.0.2.1",
+            "192.0.2.1\"",
+            "unknown",
+        ] {
+            assert_eq!(parse_header_ip(value), None, "{value}");
+        }
+        let trusted = ["127.0.0.1/32".parse().unwrap()];
+        let req = Request::builder()
+            .header("x-real-ip", "192.0.2.1")
+            .header("x-real-ip", "192.0.2.2")
+            .header("forwarded", "for=192.0.2.1;For=192.0.2.2")
+            .header("x-forwarded-for", "192.0.2.1, [::1]bad")
+            .extension(ConnectInfo("127.0.0.1:80".parse::<SocketAddr>().unwrap()))
+            .body(())
+            .unwrap();
+        for kind in [
+            ClientIpHeader::XRealIp,
+            ClientIpHeader::Forwarded,
+            ClientIpHeader::XForwardedFor,
+        ] {
+            assert_eq!(resolve_client_ip(&req, &trusted, kind), Some(trusted[0]));
+        }
+    }
+
     #[test]
     fn unknown_forwarded_hops_break_the_trust_chain() {
         let trusted = ["127.0.0.1/32".parse().unwrap()];

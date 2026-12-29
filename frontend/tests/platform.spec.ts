@@ -438,6 +438,11 @@ test("passkey sign-in sits between password sign-in and registration", async ({
   await expect(passkey).toBeEnabled();
   for (const width of [1440, 320]) {
     await page.setViewportSize({ width, height: 900 });
+    // Avoid comparing button coordinates from different stages of the reflow.
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
     const [main, key, link] = await Promise.all([
       login.boundingBox(),
       passkey.boundingBox(),

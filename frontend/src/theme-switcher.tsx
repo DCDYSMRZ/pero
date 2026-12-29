@@ -1,4 +1,5 @@
-import { CheckRounded, ContrastRounded } from "@mui/icons-material";
+import CheckRounded from "@mui/icons-material/CheckRounded";
+import ContrastRounded from "@mui/icons-material/ContrastRounded";
 import {
   IconButton,
   ListItemText,

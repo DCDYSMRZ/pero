@@ -40,8 +40,8 @@ impl IntoResponse for AuthError {
 pub(super) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
-    client_id: &mut String,
-    client_secret: &mut Option<String>,
+    client_id: String,
+    client_secret: Option<String>,
     source: &str,
 ) -> Result<(DatabaseTransaction, oauth_clients::Model), AuthError> {
     use crate::db::entity::apps;
@@ -67,14 +67,14 @@ pub async fn snapshot(
     State(state): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut input): Form<Input>,
+    Form(input): Form<Input>,
 ) -> Response {
     let result = async {
         let (db, client) = authenticate(
             &state,
             &headers,
-            &mut input.client_id,
-            &mut input.client_secret,
+            input.client_id,
+            input.client_secret,
             &format!("account-sync:{}", source.for_rate_limit()),
         )
         .await

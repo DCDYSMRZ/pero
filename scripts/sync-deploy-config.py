@@ -61,13 +61,18 @@ def main():
     previous = tomllib.loads(args.previous.read_text())
     result = refresh(defaults, previous)
     rendered = emit(result)
-    assert tomllib.loads(rendered) == result
+    if tomllib.loads(rendered) != result:
+        raise SystemExit("Generated configuration changed during TOML serialization.")
     temporary = args.output.with_name(args.output.name + '.tmp')
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        stream.write('# Generated from the current source default.toml; private deployment values retained.\n')
-        stream.write(rendered)
-    temporary.replace(args.output)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write('# Generated from the current source default.toml; private deployment values retained.\n')
+            stream.write(rendered)
+        temporary.replace(args.output)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     print('Updated configuration using current template fields; no secret values printed.')
 
 

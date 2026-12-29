@@ -1,4 +1,4 @@
-import { CheckCircleRounded } from "@mui/icons-material";
+import CheckCircleRounded from "@mui/icons-material/CheckCircleRounded";
 import { Stack, Typography } from "@mui/material";
 import { t } from "../i18n";
 

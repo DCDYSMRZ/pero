@@ -1,7 +1,7 @@
 import { Passkeys } from "./passkeys";
 import { AuthLayout } from "./components/auth-layout";
 import { AccountClosure, SecurityOverview } from "./security-overview";
-import { HistoryOutlined } from "@mui/icons-material";
+import HistoryOutlined from "@mui/icons-material/HistoryOutlined";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AdminPermissions } from "./admin-permissions";
 import {

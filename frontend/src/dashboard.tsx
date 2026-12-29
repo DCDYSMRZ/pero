@@ -1,17 +1,15 @@
 import "./styles/dashboard.css";
-import {
-  AppsOutlined,
-  ArrowForwardRounded,
-  ArrowOutwardRounded,
-  CalendarTodayOutlined,
-  CheckRounded,
-  ChevronRightRounded,
-  GroupsOutlined,
-  InboxOutlined,
-  PersonAddAltOutlined,
-  ShowChartRounded,
-  WorkspacesOutlined,
-} from "@mui/icons-material";
+import AppsOutlined from "@mui/icons-material/AppsOutlined";
+import ArrowForwardRounded from "@mui/icons-material/ArrowForwardRounded";
+import ArrowOutwardRounded from "@mui/icons-material/ArrowOutwardRounded";
+import CalendarTodayOutlined from "@mui/icons-material/CalendarTodayOutlined";
+import CheckRounded from "@mui/icons-material/CheckRounded";
+import ChevronRightRounded from "@mui/icons-material/ChevronRightRounded";
+import GroupsOutlined from "@mui/icons-material/GroupsOutlined";
+import InboxOutlined from "@mui/icons-material/InboxOutlined";
+import PersonAddAltOutlined from "@mui/icons-material/PersonAddAltOutlined";
+import ShowChartRounded from "@mui/icons-material/ShowChartRounded";
+import WorkspacesOutlined from "@mui/icons-material/WorkspacesOutlined";
 import {
   Box,
   Button,

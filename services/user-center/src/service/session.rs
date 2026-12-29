@@ -40,22 +40,22 @@ impl<'a> SessionService<'a> {
     /// The database is authoritative for revocation. A joined read avoids a cache
     /// roundtrip followed by the same database checks on every cache hit.
     pub async fn validate(&self, token: &str) -> Result<Option<SsoSession>, AppError> {
+        let account = self.browser_account(token).await?;
         Ok(self
-            .validate_account(token, true)
+            .primary_account(account, true)
             .await?
             .map(|(session, _)| session))
     }
 
-    pub(crate) async fn validate_account(
+    pub(crate) async fn primary_account(
         &self,
-        token: &str,
+        account: Option<(sso_sessions::Model, users::Model)>,
         record_activity: bool,
     ) -> Result<Option<(SsoSession, users::Model)>, AppError> {
-        let now = OffsetDateTime::now_utc();
-        let query = session_helper::primary_query(now, self.config.session_idle_ttl_seconds);
-        let Some((session, user)) = self.load_account(query, token).await? else {
+        let Some((session, user)) = account.filter(|(s, _)| !s.recovery_pending) else {
             return Ok(None);
         };
+        let now = OffsetDateTime::now_utc();
         if record_activity
             && now - session.last_seen_at
                 >= time::Duration::seconds(self.config.session_touch_interval_seconds as i64)
@@ -90,14 +90,6 @@ impl<'a> SessionService<'a> {
             OffsetDateTime::now_utc(),
             self.config.session_idle_ttl_seconds,
         );
-        self.load_account(query, token).await
-    }
-
-    async fn load_account(
-        &self,
-        query: sea_orm::Select<sso_sessions::Entity>,
-        token: &str,
-    ) -> Result<Option<(sso_sessions::Model, users::Model)>, AppError> {
         let row = query
             .filter(sso_sessions::Column::SessionKind.eq("browser"))
             .filter(sso_sessions::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))

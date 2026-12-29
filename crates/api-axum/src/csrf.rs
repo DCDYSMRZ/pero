@@ -32,13 +32,10 @@ impl<'a> CsrfConfig<'a> {
 pub fn generate_csrf(jar: CookieJar, config: &CsrfConfig<'_>) -> (CookieJar, String) {
     let random = pero_utils::crypto::generate_token();
     let ts = format!("{:x}", time::OffsetDateTime::now_utc().unix_timestamp());
-    let session_token = jar
-        .get(config.session_cookie_name)
-        .map(|c| c.value().to_owned());
-    let key = csrf_binding_key(session_token.as_deref(), config.signing_secret);
+    let key = csrf_binding_key(&jar, config);
     let message = format!("{random}.{ts}");
     let hmac = pero_utils::crypto::hmac_sha256(message.as_bytes(), &key);
-    let token = format!("{random}.{ts}.{hmac}");
+    let token = format!("{message}.{hmac}");
     let cookie = build_csrf_cookie(config, &token);
     (jar.add(cookie), token)
 }
@@ -70,34 +67,30 @@ pub fn verify_csrf(jar: &CookieJar, form_token: &str, config: &CsrfConfig<'_>) -
 }
 
 fn verify_csrf_token(token: &str, config: &CsrfConfig<'_>, jar: &CookieJar) -> bool {
-    let parts: Vec<&str> = token.splitn(3, '.').collect();
-    if parts.len() != 3 {
+    let Some((message, hmac_hex)) = token.rsplit_once('.') else {
         return false;
-    }
-    let (random, ts, hmac_hex) = (parts[0], parts[1], parts[2]);
-    let ts_seconds: i64 = match i64::from_str_radix(ts, 16) {
-        Ok(v) => v,
-        Err(_) => return false,
+    };
+    let Some((_, ts)) = message.split_once('.') else {
+        return false;
+    };
+    let Ok(ts_seconds) = i64::from_str_radix(ts, 16) else {
+        return false;
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if now.saturating_sub(ts_seconds) > config.token_ttl.whole_seconds() {
         return false;
     }
-    let session_token = jar
-        .get(config.session_cookie_name)
-        .map(|c| c.value().to_owned());
-    let key = csrf_binding_key(session_token.as_deref(), config.signing_secret);
-    let message = format!("{random}.{ts}");
+    let key = csrf_binding_key(jar, config);
     let expected = pero_utils::crypto::hmac_sha256(message.as_bytes(), &key);
     pero_utils::crypto::constant_time_eq(expected.as_bytes(), hmac_hex.as_bytes())
 }
 
-fn csrf_binding_key(session_token: Option<&str>, csrf_secret: &str) -> Vec<u8> {
-    let mut key = Vec::new();
-    if let Some(token) = session_token {
-        key.extend_from_slice(pero_utils::crypto::sha256_hex(token).as_bytes());
-    }
-    key.extend_from_slice(csrf_secret.as_bytes());
+fn csrf_binding_key(jar: &CookieJar, config: &CsrfConfig<'_>) -> Vec<u8> {
+    let mut key = jar
+        .get(config.session_cookie_name)
+        .map(|cookie| pero_utils::crypto::sha256_hex(cookie.value()).into_bytes())
+        .unwrap_or_default();
+    key.extend_from_slice(config.signing_secret.as_bytes());
     key
 }
 

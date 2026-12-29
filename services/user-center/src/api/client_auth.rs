@@ -51,22 +51,16 @@ pub fn apply(
 pub(super) async fn authenticate(
     state: &crate::state::app::AppState,
     headers: &HeaderMap,
-    client_id: &mut String,
-    client_secret: &mut Option<String>,
+    client_id: String,
+    client_secret: Option<String>,
     source: &str,
 ) -> Result<(DatabaseTransaction, oauth_clients::Model), TokenEndpointError> {
-    apply(headers, client_id, client_secret)?;
-    let request = TokenRequest {
-        device_code: None,
-        grant_type: String::new(),
-        code: None,
-        redirect_uri: None,
-        code_verifier: None,
-        refresh_token: None,
-        scope: None,
-        client_id: client_id.clone(),
-        client_secret: client_secret.clone(),
+    let mut request = TokenRequest {
+        client_id,
+        client_secret,
+        ..Default::default()
     };
+    apply(headers, &mut request.client_id, &mut request.client_secret)?;
     let service = TokenService::new(state);
     let client = service
         .authenticate_endpoint(&request, source, 6000)
@@ -78,7 +72,7 @@ pub(super) async fn authenticate(
         )
     })?;
     service
-        .revalidate_grant(&txn, &client, client_secret.as_deref())
+        .revalidate_grant(&txn, &client, request.client_secret.as_deref())
         .await?;
     Ok((txn, client))
 }

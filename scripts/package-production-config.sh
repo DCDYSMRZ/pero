@@ -17,7 +17,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 PYTHON="${PERO_PYTHON:-python3}"
-"$PYTHON" -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ required; set PERO_PYTHON"'
+"$PYTHON" -c 'import sys
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11+ required; set PERO_PYTHON")'
 CONFIG_DIR="$(cd "$CONFIG_DIR" && pwd)"
 for file in production.toml bootstrap.toml keys/private.pem keys/public.pem; do
     test -s "$CONFIG_DIR/$file" || { echo "Missing $CONFIG_DIR/$file" >&2; exit 1; }

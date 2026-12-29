@@ -22,7 +22,7 @@ use crate::{
     state::{app::AppState, session::SsoSession},
     web::{
         dashboard::guard::AdminContext,
-        session::extract_account,
+        session::BrowserAccount,
         util::{self, CsrfOnly},
     },
 };
@@ -35,8 +35,11 @@ pub struct AccountContext {
 impl FromRequestParts<AppState> for AccountContext {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Response> {
-        let jar = CookieJar::from_headers(&parts.headers);
-        let (session, user) = extract_account(state, &jar, true)
+        let account = BrowserAccount::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let (session, user) = account
+            .primary(state, true)
             .await
             .map_err(IntoResponse::into_response)?
             .ok_or_else(|| {

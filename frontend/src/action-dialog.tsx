@@ -15,11 +15,9 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material";
-import {
-  CloseRounded,
-  EditOutlined,
-  ContentCopyRounded,
-} from "@mui/icons-material";
+import CloseRounded from "@mui/icons-material/CloseRounded";
+import EditOutlined from "@mui/icons-material/EditOutlined";
+import ContentCopyRounded from "@mui/icons-material/ContentCopyRounded";
 import { useState } from "react";
 import { FieldsForm, type Field } from "./forms";
 import type { Values } from "./contracts";

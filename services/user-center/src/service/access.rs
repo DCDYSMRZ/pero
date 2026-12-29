@@ -515,16 +515,18 @@ pub(super) async fn lock_active_grant<C: ConnectionTrait>(
     active_grant(user_id, app_id).lock_exclusive().one(db).await
 }
 
+pub(super) fn active_app_access_query(user_id: Uuid, app_id: Uuid) -> sea_orm::Select<uaa::Entity> {
+    active_grant(user_id, app_id)
+        .inner_join(apps_entity::Entity)
+        .filter(apps_entity::Column::Status.eq(CommonStatus::Active))
+}
+
 pub async fn active_app_access<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
     app_id: Uuid,
 ) -> Result<Option<uaa::Model>, sea_orm::DbErr> {
-    active_grant(user_id, app_id)
-        .inner_join(apps_entity::Entity)
-        .filter(apps_entity::Column::Status.eq(CommonStatus::Active))
-        .one(db)
-        .await
+    active_app_access_query(user_id, app_id).one(db).await
 }
 
 pub struct GrantAccess {

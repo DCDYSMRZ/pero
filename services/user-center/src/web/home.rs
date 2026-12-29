@@ -3,15 +3,26 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 
 use crate::state::app::AppState;
-use crate::web::{navigation::UserLayout, session::extract_account, util};
+use crate::web::{navigation::UserLayout, session::BrowserAccount, util};
 
 #[derive(Debug, serde::Serialize)]
 pub struct HomeView {
     pub layout: Option<UserLayout>,
 }
 
-pub async fn home(State(state): State<AppState>, jar: CookieJar) -> Response {
-    let layout = match extract_account(&state, &jar, true).await {
+pub async fn home(state: State<AppState>, jar: CookieJar) -> Response {
+    match super::session::extract_browser_account(&state, &jar).await {
+        Ok(account) => page(state, jar, BrowserAccount(account)).await,
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(super) async fn page(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    account: BrowserAccount,
+) -> Response {
+    let layout = match account.primary(&state, true).await {
         Ok(Some((_, user))) => match UserLayout::from_user(&state.db, &user).await {
             Ok(layout) => Some(layout),
             Err(error) => return util::dependency_error(error),

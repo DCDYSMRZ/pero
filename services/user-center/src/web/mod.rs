@@ -46,7 +46,7 @@ async fn notification_language(request: Request, next: Next) -> Response {
 pub fn routes(state: crate::state::app::AppState) -> Router<crate::state::app::AppState> {
     let directory = state.config.frontend.static_dir.clone();
     let pages = Router::new()
-        .route("/", axum::routing::get(home::home))
+        .route("/", axum::routing::get(home::page))
         .route(
             "/device",
             axum::routing::get(oauth2::device::get).post(oauth2::device::post),

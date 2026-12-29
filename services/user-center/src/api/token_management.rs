@@ -10,6 +10,7 @@ use axum::{
 };
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect};
 use serde::Deserialize;
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub struct Input {
@@ -36,20 +37,48 @@ async fn refresh(
     refresh_tokens::Entity::find()
         .filter(refresh_tokens::Column::TokenHash.eq(pero_utils::crypto::sha256_hex(token)))
         .filter(refresh_tokens::Column::ClientId.eq(client.id))
+        .filter(refresh_tokens::Column::AppId.eq(client.app_id))
         .one(db)
         .await
 }
+
+// Introspection and revocation require the same live RP-to-SSO binding.
+async fn refresh_session(
+    db: &DatabaseTransaction,
+    client: &oauth_clients::Model,
+    token: &refresh_tokens::Model,
+    idle_ttl: u64,
+) -> Result<Option<Uuid>, sea_orm::DbErr> {
+    let Some(sid) = token.client_session_id else {
+        return Ok(None);
+    };
+    let session = crate::service::app_session::active_session_query(
+        client,
+        token.user_id,
+        sid,
+        token.tenant_id,
+        idle_ttl,
+    )
+    .filter(sso_sessions::Column::Id.eq(token.session_id))
+    .select_only()
+    .column(sso_sessions::Column::Id)
+    .into_tuple::<Uuid>()
+    .one(db)
+    .await?;
+    Ok(session.map(|_| sid))
+}
+
 pub async fn introspect(
     State(state): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: axum::http::HeaderMap,
-    Form(mut input): Form<Input>,
+    Form(input): Form<Input>,
 ) -> Response {
     let (txn, client) = match super::client_auth::authenticate(
         &state,
         &headers,
-        &mut input.client_id,
-        &mut input.client_secret,
+        input.client_id,
+        input.client_secret,
         &source.for_rate_limit(),
     )
     .await
@@ -172,38 +201,17 @@ async fn inspect(
             return Ok(serde_json::json!({"active":false}));
         }
     }
-    let Some(sid) = rt.client_session_id else {
-        return Ok(serde_json::json!({"active":false}));
-    };
-    if crate::service::app_session::sso_for_client(
-        db,
-        sid,
-        rt.user_id,
-        client.id,
-        client.app_id,
-        rt.tenant_id,
-    )
-    .await?
-        != Some(rt.session_id)
+    if refresh_session(db, client, &rt, config.sso.session_idle_ttl_seconds)
+        .await?
+        .is_none()
     {
         return Ok(serde_json::json!({"active":false}));
     }
-    let session = crate::db::helper::session::app_query(
-        now,
-        config.sso.session_idle_ttl_seconds,
-        client.app_id,
-    )
-    .filter(sso_sessions::Column::Id.eq(rt.session_id))
-    .filter(sso_sessions::Column::UserId.eq(rt.user_id))
-    .one(db)
-    .await?;
     let user = crate::db::entity::users::Entity::find_by_id(rt.user_id)
         .one(db)
         .await?;
-    if session.is_none()
-        || !user.is_some_and(|u| {
-            u.deleted_at.is_none() && u.status == crate::db::enums::UserStatus::Active
-        })
+    if !user
+        .is_some_and(|u| u.deleted_at.is_none() && u.status == crate::db::enums::UserStatus::Active)
     {
         return Ok(serde_json::json!({"active":false}));
     }
@@ -218,13 +226,13 @@ pub async fn revoke(
     State(state): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: axum::http::HeaderMap,
-    Form(mut input): Form<Input>,
+    Form(input): Form<Input>,
 ) -> Response {
     let (txn, client) = match super::client_auth::authenticate(
         &state,
         &headers,
-        &mut input.client_id,
-        &mut input.client_secret,
+        input.client_id,
+        input.client_secret,
         &source.for_rate_limit(),
     )
     .await
@@ -246,20 +254,17 @@ pub async fn revoke(
         let target = if let Some(rt) = refresh(&txn, &input.token, &client).await? {
             if rt.expires_at <= time::OffsetDateTime::now_utc()
                 || rt.revoked_at.is_some() && rt.revoke_reason.as_deref() != Some("rotation")
-                || crate::db::helper::session::app_query(
-                    time::OffsetDateTime::now_utc(),
-                    state.config.sso.session_idle_ttl_seconds,
-                    client.app_id,
-                )
-                .filter(sso_sessions::Column::Id.eq(rt.session_id))
-                .filter(sso_sessions::Column::UserId.eq(rt.user_id))
-                .one(&txn)
-                .await?
-                .is_none()
             {
                 None
             } else {
-                rt.client_session_id.map(|sid| {
+                refresh_session(
+                    &txn,
+                    &client,
+                    &rt,
+                    state.config.sso.session_idle_ttl_seconds,
+                )
+                .await?
+                .map(|sid| {
                     (
                         rt.user_id,
                         sid,

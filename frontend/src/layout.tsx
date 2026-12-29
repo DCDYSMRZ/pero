@@ -1,32 +1,30 @@
 import { InboxBell } from "./inbox";
 import { FilingLink } from "./components/filing-link";
-import {
-  AdminPanelSettingsOutlined,
-  ApartmentOutlined,
-  AppsOutlined,
-  ArrowOutwardRounded,
-  AssignmentOutlined,
-  ChevronRightRounded,
-  DashboardOutlined,
-  DevicesOutlined,
-  FactCheckOutlined,
-  FingerprintOutlined,
-  GroupOutlined,
-  GroupsOutlined,
-  HistoryOutlined,
-  HomeOutlined,
-  InboxOutlined,
-  KeyboardArrowDownRounded,
-  LinkOutlined,
-  LogoutOutlined,
-  MenuOpenRounded,
-  MenuRounded,
-  NotificationsOutlined,
-  PersonAddAltOutlined,
-  PersonOutlined,
-  ShieldOutlined,
-  VerifiedUserOutlined,
-} from "@mui/icons-material";
+import AdminPanelSettingsOutlined from "@mui/icons-material/AdminPanelSettingsOutlined";
+import ApartmentOutlined from "@mui/icons-material/ApartmentOutlined";
+import AppsOutlined from "@mui/icons-material/AppsOutlined";
+import ArrowOutwardRounded from "@mui/icons-material/ArrowOutwardRounded";
+import AssignmentOutlined from "@mui/icons-material/AssignmentOutlined";
+import ChevronRightRounded from "@mui/icons-material/ChevronRightRounded";
+import DashboardOutlined from "@mui/icons-material/DashboardOutlined";
+import DevicesOutlined from "@mui/icons-material/DevicesOutlined";
+import FactCheckOutlined from "@mui/icons-material/FactCheckOutlined";
+import FingerprintOutlined from "@mui/icons-material/FingerprintOutlined";
+import GroupOutlined from "@mui/icons-material/GroupOutlined";
+import GroupsOutlined from "@mui/icons-material/GroupsOutlined";
+import HistoryOutlined from "@mui/icons-material/HistoryOutlined";
+import HomeOutlined from "@mui/icons-material/HomeOutlined";
+import InboxOutlined from "@mui/icons-material/InboxOutlined";
+import KeyboardArrowDownRounded from "@mui/icons-material/KeyboardArrowDownRounded";
+import LinkOutlined from "@mui/icons-material/LinkOutlined";
+import LogoutOutlined from "@mui/icons-material/LogoutOutlined";
+import MenuOpenRounded from "@mui/icons-material/MenuOpenRounded";
+import MenuRounded from "@mui/icons-material/MenuRounded";
+import NotificationsOutlined from "@mui/icons-material/NotificationsOutlined";
+import PersonAddAltOutlined from "@mui/icons-material/PersonAddAltOutlined";
+import PersonOutlined from "@mui/icons-material/PersonOutlined";
+import ShieldOutlined from "@mui/icons-material/ShieldOutlined";
+import VerifiedUserOutlined from "@mui/icons-material/VerifiedUserOutlined";
 import {
   Avatar,
   Box,

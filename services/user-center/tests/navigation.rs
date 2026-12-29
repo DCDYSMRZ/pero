@@ -45,6 +45,13 @@ async fn navigation_and_dashboard_share_live_administrator_entitlement() {
         pero_http_client_reqwest::ReqwestHttpClient::from_config(&config.http_config).unwrap();
     let state = AppState::new(config, db.clone(), cache, http);
     let app = user_center::router::build(state.clone());
+    let direct = Router::new()
+        .route("/", axum::routing::get(user_center::web::home::home))
+        .route(
+            "/account/messages/summary",
+            axum::routing::get(user_center::web::account::inbox::summary),
+        )
+        .with_state(state.clone());
     let (status, value) = get(&app, "", "/").await;
     assert_eq!(status, StatusCode::OK);
     assert!(value["data"]["layout"].is_null());
@@ -127,6 +134,13 @@ async fn navigation_and_dashboard_share_live_administrator_entitlement() {
         }
         if username == "admin" {
             admin_token = token;
+        } else if username == "member" {
+            for path in ["/", "/account/messages/summary"] {
+                assert_eq!(
+                    get(&app, &token, path).await,
+                    get(&direct, &token, path).await
+                );
+            }
         }
     }
 

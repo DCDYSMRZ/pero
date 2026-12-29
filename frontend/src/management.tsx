@@ -1,10 +1,8 @@
 import { Segment } from "./components/segment";
 import { can, canReviewAppRequests, isSuper } from "./permissions";
-import {
-  AddRounded,
-  MoreVertRounded,
-  SearchRounded,
-} from "@mui/icons-material";
+import AddRounded from "@mui/icons-material/AddRounded";
+import MoreVertRounded from "@mui/icons-material/MoreVertRounded";
+import SearchRounded from "@mui/icons-material/SearchRounded";
 import {
   Box,
   Button,

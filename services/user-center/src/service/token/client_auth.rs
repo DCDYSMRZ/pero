@@ -65,31 +65,29 @@ impl TokenService<'_> {
 
         match client.r#type {
             OauthClientType::Confidential => {
-                let secret = form.client_secret.as_deref().unwrap_or("");
-                let hash = client.secret_hash.clone().unwrap_or_default();
-                let verify = |hash: String| async move {
-                    pero_utils::crypto::verify_secret_async(secret, &hash)
-                        .await
-                        .map_err(|error| {
-                            tracing::error!(
-                                client_id = %client_identifier,
-                                reason = error.code(),
-                                "OAuth client secret verification unavailable"
-                            );
-                            TokenEndpointError::error_desc(
-                                OAuth2ErrorCode::TemporarilyUnavailable,
-                                "Client secret verification unavailable",
-                            )
-                        })
+                let secret = form.client_secret.as_deref().unwrap_or_default();
+                let verify = |hash: &str| {
+                    pero_utils::crypto::verify_secret(secret, hash).map_err(|error| {
+                        tracing::error!(
+                            client_id = %client.id,
+                            reason = error.code(),
+                            "OAuth client secret verification unavailable"
+                        );
+                        TokenEndpointError::error_desc(
+                            OAuth2ErrorCode::TemporarilyUnavailable,
+                            "Client secret verification unavailable",
+                        )
+                    })
                 };
-                let mut valid = !hash.is_empty() && verify(hash).await?;
+                let hash = client.secret_hash.as_deref().unwrap_or_default();
+                let mut valid = !hash.is_empty() && verify(hash)?;
                 if !valid
                     && client
                         .previous_secret_expires_at
                         .is_some_and(|at| at > time::OffsetDateTime::now_utc())
-                    && let Some(previous) = client.previous_secret_hash.clone()
+                    && let Some(previous) = client.previous_secret_hash.as_deref()
                 {
-                    valid = verify(previous).await?;
+                    valid = verify(previous)?;
                 }
                 if !valid {
                     return Err(TokenEndpointError::Unauthorized);

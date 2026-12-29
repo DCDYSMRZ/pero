@@ -163,6 +163,18 @@ interface FormPage extends AccountPage {
   form: Values;
   error: string;
 }
+export interface Delivery {
+  id: string;
+  attempts: number;
+  last_error: string | null;
+  status: string;
+  can_retry: boolean;
+  created_at: string;
+}
+interface ClientDelivery extends Delivery {
+  identifier: string;
+}
+
 export interface RowsPage<T> extends ListPage {
   rows: T[];
 }
@@ -342,39 +354,20 @@ export interface ViewDataMap {
     request_id: string | null;
     created_at: string;
   }>;
-  NotificationListView: RowsPage<{
-    id: string;
-    kind: string;
-    channel: string;
-    recipient: string;
-    status: string;
-    attempts: number;
-    last_error: string | null;
-    http_status: number | null;
-    created_at: string;
-    updated_at: string;
-    can_retry: boolean;
-  }> & {
-    logout_rows: {
-      id: string;
-      identifier: string;
-      attempts: number;
-      last_error: string | null;
-      status: string;
-      can_retry: boolean;
-      created_at: string;
-    }[];
-    sync_rows: {
-      id: string;
+  NotificationListView: RowsPage<
+    Delivery & {
+      kind: string;
+      channel: string;
+      recipient: string;
+      http_status: number | null;
+      updated_at: string;
+    }
+  > & {
+    logout_rows: ClientDelivery[];
+    sync_rows: (ClientDelivery & {
       user_id: string;
       kind: string;
-      identifier: string;
-      attempts: number;
-      last_error: string | null;
-      status: string;
-      can_retry: boolean;
-      created_at: string;
-    }[];
+    })[];
     enabled: boolean;
     summary: { pending: number; overdue: number; failing: number };
   };

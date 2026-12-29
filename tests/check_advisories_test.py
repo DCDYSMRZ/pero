@@ -43,6 +43,14 @@ class AdvisoryPolicyTest(unittest.TestCase):
             yanked['warnings']['yanked'] = [{'advisory': None, 'package': {'name': 'test-macro', 'version': '1.0.0'}}]
             self.assertNotEqual(check(yanked, policy), 0)
             self.assertNotEqual(check({}, policy), 0)
+            for incomplete in [
+                {'list': [], 'found': True},
+                {'list': [], 'count': 1},
+                {'list': {}},
+            ]:
+                with self.subTest(incomplete=incomplete):
+                    self.assertNotEqual(check(dict(report, vulnerabilities=incomplete), policy), 0)
+            self.assertNotEqual(check(dict(report, warnings={'yanked': {}}), policy), 0)
 
 
 class OsvPolicyTest(unittest.TestCase):
@@ -76,6 +84,8 @@ class OsvPolicyTest(unittest.TestCase):
                 {'rules': dict(policy, expires='2000-01-01')},
                 {'response': {'vulns': result['vulns'] + [{'id': 'NEW-1'}]}},
                 {'response': {'next_page_token': 'more'}},
+                {'response': {'error': 'lookup failed'}},
+                {'response': {'vulns': {}}},
             ]:
                 with self.subTest(kwargs=kwargs), self.assertRaises(SystemExit):
                     check(**kwargs)

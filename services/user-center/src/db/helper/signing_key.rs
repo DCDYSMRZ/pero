@@ -1,12 +1,12 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait, FromQueryResult,
-    QueryFilter, QuerySelect, Statement, sea_query::Expr,
+    ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait,
+    FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait, Statement, sea_query::Expr,
 };
 
 use super::identity_provider::find_local_provider;
 use crate::db::crypto_expr::pgp_decrypt_expr;
-use crate::db::entity::identity_provider_keys as ipk;
-use crate::db::enums::{KeyAlgorithm, KeyUse};
+use crate::db::entity::{identity_provider_keys as ipk, identity_providers as providers};
+use crate::db::enums::{IdentityProviderKind, KeyAlgorithm, KeyUse};
 
 #[derive(Clone, FromQueryResult)]
 pub struct SigningKeyRow {
@@ -24,14 +24,13 @@ pub struct SigningKeyMaterial {
     pub private_key: String,
 }
 
-fn unrevoked_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
+fn unrevoked() -> Condition {
     let now = time::OffsetDateTime::now_utc();
-    ipk::Entity::find()
-        .filter(ipk::Column::ProviderId.eq(provider))
-        .filter(ipk::Column::Use.eq(KeyUse::Sig))
-        .filter(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256))
-        .filter(ipk::Column::RevokedAt.is_null())
-        .filter(
+    Condition::all()
+        .add(ipk::Column::Use.eq(KeyUse::Sig))
+        .add(ipk::Column::Algorithm.eq(KeyAlgorithm::Rs256))
+        .add(ipk::Column::RevokedAt.is_null())
+        .add(
             ipk::Column::NotBefore
                 .is_null()
                 .or(ipk::Column::NotBefore.lte(now)),
@@ -39,14 +38,44 @@ fn unrevoked_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
 }
 
 /// JWKS publication and online token verification share the same expiry window.
-pub(crate) fn verification_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
+fn verifiable() -> Condition {
     let now = time::OffsetDateTime::now_utc();
-    unrevoked_keys(provider).filter(
+    unrevoked().add(
         ipk::Column::ExpiresAt
             .is_null()
             .or(ipk::Column::ExpiresAt.gt(now))
             .or(ipk::Column::LastIssuedUntil.gt(now)),
     )
+}
+
+pub(crate) fn verification_keys(provider: uuid::Uuid) -> sea_orm::Select<ipk::Entity> {
+    ipk::Entity::find()
+        .filter(ipk::Column::ProviderId.eq(provider))
+        .filter(verifiable())
+}
+
+/// A missing local provider is a service error. A missing key is an invalid token.
+/// Read only the PEM needed for verification, without loading encrypted private keys.
+async fn public_key<C: ConnectionTrait>(
+    db: &C,
+    kid: &str,
+    usage: Condition,
+) -> Result<Option<String>, DbErr> {
+    let condition = usage.add(ipk::Column::Kid.eq(kid));
+    providers::Entity::find()
+        .filter(providers::Column::Kind.eq(IdentityProviderKind::Local))
+        .join(
+            JoinType::LeftJoin,
+            providers::Relation::IdentityProviderKeys
+                .def()
+                .on_condition(move |_, _| condition.clone()),
+        )
+        .select_only()
+        .column(ipk::Column::PublicKeyPem)
+        .into_tuple::<Option<String>>()
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::Custom("local provider not found".into()))
 }
 
 pub async fn find_active_signing_key<C>(db: &C) -> Result<Option<SigningKeyRow>, DbErr>
@@ -55,7 +84,9 @@ where
 {
     let provider = find_local_provider(db).await?;
 
-    unrevoked_keys(provider.id)
+    ipk::Entity::find()
+        .filter(ipk::Column::ProviderId.eq(provider.id))
+        .filter(unrevoked())
         .filter(ipk::Column::Active.eq(true))
         .filter(
             ipk::Column::ExpiresAt
@@ -137,17 +168,17 @@ where
         .await
 }
 
+pub(crate) async fn verification_public_key<C: ConnectionTrait>(
+    db: &C,
+    kid: &str,
+) -> Result<Option<String>, DbErr> {
+    public_key(db, kid, verifiable()).await
+}
+
 /// Historical keys can still identify an expired logout hint until explicitly revoked.
 pub(crate) async fn logout_hint_public_key<C: ConnectionTrait>(
     db: &C,
     kid: &str,
 ) -> Result<Option<String>, DbErr> {
-    let provider = find_local_provider(db).await?;
-    unrevoked_keys(provider.id)
-        .filter(ipk::Column::Kid.eq(kid))
-        .select_only()
-        .column(ipk::Column::PublicKeyPem)
-        .into_tuple()
-        .one(db)
-        .await
+    public_key(db, kid, unrevoked()).await
 }

@@ -1,9 +1,7 @@
-import {
-  CheckCircleRounded,
-  FingerprintRounded,
-  RadioButtonUncheckedRounded,
-  ShieldRounded,
-} from "@mui/icons-material";
+import CheckCircleRounded from "@mui/icons-material/CheckCircleRounded";
+import FingerprintRounded from "@mui/icons-material/FingerprintRounded";
+import RadioButtonUncheckedRounded from "@mui/icons-material/RadioButtonUncheckedRounded";
+import ShieldRounded from "@mui/icons-material/ShieldRounded";
 import {
   Alert,
   Avatar,

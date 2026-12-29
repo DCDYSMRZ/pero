@@ -16,16 +16,14 @@ import {
   Stepper,
   Typography,
 } from "@mui/material";
-import {
-  AddRounded,
-  CheckCircleOutlineRounded,
-  EditOutlined,
-  ExpandLessRounded,
-  ExpandMoreRounded,
-  FingerprintOutlined,
-  KeyOutlined,
-  MoreHorizRounded,
-} from "@mui/icons-material";
+import AddRounded from "@mui/icons-material/AddRounded";
+import CheckCircleOutlineRounded from "@mui/icons-material/CheckCircleOutlineRounded";
+import EditOutlined from "@mui/icons-material/EditOutlined";
+import ExpandLessRounded from "@mui/icons-material/ExpandLessRounded";
+import ExpandMoreRounded from "@mui/icons-material/ExpandMoreRounded";
+import FingerprintOutlined from "@mui/icons-material/FingerprintOutlined";
+import KeyOutlined from "@mui/icons-material/KeyOutlined";
+import MoreHorizRounded from "@mui/icons-material/MoreHorizRounded";
 import { date, errorText, request, RequestError } from "./api";
 import { deviceName } from "./components/device-name";
 import { Label } from "./components/label";

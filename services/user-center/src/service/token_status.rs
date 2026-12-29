@@ -1,13 +1,16 @@
 //! One online access-token decision shared by UserInfo and introspection.
 use crate::{
     db::{
-        entity::{oauth_clients, sso_sessions, users},
+        entity::{apps, oauth_clients, user_app_access, users},
         enums::{CommonStatus, UserStatus},
     },
     state::app::AppState,
 };
 use pero_utils::oauth::jwt::{self, AccessTokenClaims};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+    sea_query::Expr,
+};
 
 pub struct ActiveAccess {
     pub claims: AccessTokenClaims,
@@ -44,8 +47,7 @@ pub(crate) async fn active_access_in<C: ConnectionTrait>(
     let Ok(kid) = jwt::decode_jwt_kid(token) else {
         return Ok(None);
     };
-    let Some(key) = crate::db::helper::signing_key::find_verification_key_by_kid(db, &kid).await?
-    else {
+    let Some(key) = crate::db::helper::signing_key::verification_public_key(db, &kid).await? else {
         return Ok(None);
     };
     let Ok(unverified) = jwt::decode_access_token_claims_unverified(token) else {
@@ -59,32 +61,25 @@ pub(crate) async fn active_access_in<C: ConnectionTrait>(
     else {
         return Ok(None);
     };
-    let Ok(claims) = jwt::verify_access_token(
-        token,
-        &config.oidc.issuer,
-        &client.identifier,
-        &key.public_key_pem,
-    ) else {
+    let Ok(claims) = jwt::verify_access_token(token, &config.oidc.issuer, &client.identifier, &key)
+    else {
         return Ok(None);
     };
     let Ok(id) = uuid::Uuid::parse_str(&claims.sub) else {
         return Ok(None);
     };
-    let Some(user) = users::Entity::find_by_id(id).one(db).await? else {
-        return Ok(None);
-    };
-    if user.deleted_at.is_some()
-        || user.status != UserStatus::Active
-        || claims.client_version != client.token_version
+    if claims.client_version != client.token_version
+        || !claims
+            .scope
+            .split_whitespace()
+            .all(|s| super::scope::contains(&client.scopes, s))
     {
         return Ok(None);
     }
-    let Some(access) = super::access::active_app_access(db, id, client.app_id).await? else {
-        return Ok(None);
-    };
-    if access.token_version != claims.access_version {
-        return Ok(None);
-    }
+    let mut access = super::access::active_app_access_query(id, client.app_id)
+        .filter(user_app_access::Column::TokenVersion.eq(claims.access_version))
+        .select_only()
+        .column(user_app_access::Column::UserId);
     let tenant = if let Some(raw) = claims.tenant_id.as_deref() {
         let Ok(tenant_id) = uuid::Uuid::parse_str(raw) else {
             return Ok(None);
@@ -101,12 +96,7 @@ pub(crate) async fn active_access_in<C: ConnectionTrait>(
         }
         Some(ctx)
     } else {
-        let app = crate::db::entity::apps::Entity::find_by_id(client.app_id)
-            .one(db)
-            .await?;
-        if !app.is_some_and(|app| app.system) {
-            return Ok(None);
-        }
+        access = access.filter(apps::Column::System.eq(true));
         None
     };
     let Some(sid) = claims
@@ -116,38 +106,22 @@ pub(crate) async fn active_access_in<C: ConnectionTrait>(
     else {
         return Ok(None);
     };
-    let Some(sso_id) = super::app_session::sso_for_client(
-        db,
-        sid,
+    let Some((session, Some(user))) = super::app_session::active_session_query(
+        &client,
         id,
-        client.id,
-        client.app_id,
+        sid,
         tenant.as_ref().map(|t| t.tenant_id),
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let Some(session) = crate::db::helper::session::app_query(
-        time::OffsetDateTime::now_utc(),
         config.sso.session_idle_ttl_seconds,
-        client.app_id,
     )
-    .filter(sso_sessions::Column::Id.eq(sso_id))
-    .filter(sso_sessions::Column::UserId.eq(id))
+    .filter(Expr::exists(access.into_query()))
+    .filter(users::Column::DeletedAt.is_null())
+    .filter(users::Column::Status.eq(UserStatus::Active))
+    .find_also_related(users::Entity)
     .one(db)
     .await?
     else {
         return Ok(None);
     };
-    let scopes = claims
-        .scope
-        .split_whitespace()
-        .map(String::from)
-        .collect::<Vec<_>>();
-    if !super::scope::allowed(&scopes, &client.scopes) {
-        return Ok(None);
-    }
     Ok(Some(ActiveAccess {
         claims,
         user,

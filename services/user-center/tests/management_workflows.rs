@@ -3276,6 +3276,147 @@ async fn approval_progress_members_and_audit_share_existing_security() {
 
 #[tokio::test]
 #[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn account_reads_respect_session_lifetime_and_pending_contact_changes() {
+    let f = Fixture::new().await;
+    let (cookie, _, session, _) = f.login(f.user).await;
+    let router = user_center::router::build(f.state.clone());
+    let summary = "/account/messages/summary";
+    let profile = "/account/profile";
+    f.sql(
+        "UPDATE sso_sessions SET last_seen_at=now()-interval '1 minute' WHERE id=$1",
+        vec![session.into()],
+    )
+    .await;
+    let last_seen = async || {
+        user_center::db::entity::sso_sessions::Entity::find_by_id(session)
+            .one(&f.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_seen_at
+    };
+    let before = last_seen().await;
+    assert_eq!(
+        call(&router, &cookie, summary, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(last_seen().await, before);
+
+    f.sql(
+        "INSERT INTO contact_change_requests(user_id,change_type,new_value,nonce,verification_code_hash,expires_at)
+         VALUES ($1,'email','Member@Example.test','email-nonce','fixture',now()+interval '1 hour'),
+                ($1,'phone','+12025550123','phone-nonce','fixture',now()+interval '1 hour')",
+        vec![f.user.into()],
+    ).await;
+    let (_, page, _) = call(&router, &cookie, profile, None).await;
+    assert!(last_seen().await > before);
+    let user = &page["data"]["user"];
+    assert_eq!(user["has_password"], false);
+    assert_eq!(user["pending_email_nonce"], "email-nonce");
+    assert_eq!(user["pending_email_value"], "Member@Example.test");
+    assert_eq!(user["pending_phone_nonce"], "phone-nonce");
+    assert_eq!(user["pending_phone_value"], "+12025550123");
+
+    f.sql(
+        "UPDATE contact_change_requests SET requested_at=now()-interval '1 hour',expires_at=now()-interval '1 minute'
+         WHERE user_id=$1 AND change_type='phone'",
+        vec![f.user.into()],
+    ).await;
+    f.sql(
+        "INSERT INTO identities(user_id,provider_id,kind,subject,password_hash,password_algorithm)
+         SELECT $1,id,'password','member','fixture','fixture' FROM identity_providers WHERE kind='local'",
+        vec![f.user.into()],
+    ).await;
+    let (_, page, _) = call(&router, &cookie, profile, None).await;
+    let user = &page["data"]["user"];
+    assert_eq!(user["has_password"], true);
+    assert_eq!(user["pending_email_nonce"], "email-nonce");
+    assert_eq!(user["pending_phone_nonce"], "");
+    assert_eq!(user["pending_phone_value"], "");
+
+    f.sql(
+        "UPDATE sso_sessions SET revoked_at=now() WHERE id=$1",
+        vec![session.into()],
+    )
+    .await;
+    assert_eq!(
+        call(&router, &cookie, summary, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&router, &cookie, profile, None).await.1["redirect"],
+        "/account/login?redirect=%2Faccount%2Fprofile"
+    );
+    assert!(call(&router, &cookie, "/", None).await.1["data"]["layout"].is_null());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
+async fn refresh_revocation_requires_the_matching_parent_session() {
+    let f = Fixture::new().await;
+    f.sql(
+        "INSERT INTO user_app_access(user_id,app_id) VALUES($1,$2)",
+        vec![f.user.into(), f.app.into()],
+    )
+    .await;
+    let (_, _, first, _) = f.login(f.user).await;
+    let (_, _, second, _) = f.login(f.user).await;
+    let access = f.token(first).await;
+    let refresh = pero_utils::crypto::generate_token();
+    let router = user_center::router::build(f.state.clone());
+    let client = f.client.to_string();
+    f.sql("INSERT INTO refresh_tokens(token_hash,user_id,app_id,client_id,session_id,client_session_id,tenant_id,tenant_version,tenant_member_version,scopes,expires_at)
+        SELECT $1, a.user_id, a.app_id, c.client_id, $2, c.id, t.id, t.auth_version, m.auth_version, ARRAY['openid'], now()+interval '1 hour'
+        FROM client_sessions c JOIN app_sessions a ON a.id=c.app_session_id
+        JOIN tenants t ON t.id=c.tenant_id JOIN tenant_members m ON m.tenant_id=t.id AND m.user_id=a.user_id
+        WHERE a.sso_session_id=$3",
+        vec![pero_utils::crypto::sha256_hex(&refresh).into(),second.into(),first.into()]).await;
+    let credentials = [
+        ("client_id", client.as_str()),
+        ("client_secret", f.secret.as_str()),
+        ("token", refresh.as_str()),
+    ];
+    let inspect = "/api/oauth2/introspect";
+    let revoke = "/api/oauth2/revoke";
+    assert_eq!(
+        call(&router, "", inspect, Some(&credentials)).await.1["active"],
+        false
+    );
+    assert_eq!(
+        call(&router, "", revoke, Some(&credentials)).await.0,
+        StatusCode::OK
+    );
+    let mut original = credentials;
+    original[2].1 = &access;
+    assert_eq!(
+        call(&router, "", inspect, Some(&original)).await.1["active"],
+        true
+    );
+
+    // With a consistent grant, normal revocation still closes this client session.
+    f.sql(
+        "UPDATE refresh_tokens SET session_id=$1 WHERE session_id=$2",
+        vec![first.into(), second.into()],
+    )
+    .await;
+    assert_eq!(
+        call(&router, "", inspect, Some(&credentials)).await.1["active"],
+        true
+    );
+    assert_eq!(
+        call(&router, "", revoke, Some(&credentials)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&router, "", inspect, Some(&original)).await.1["active"],
+        false
+    );
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated PostgreSQL and Redis"]
 async fn rotation_and_revocation_are_visible_to_online_clients() {
     let f = Fixture::new().await;
     user_center::service::access::grant_app(

@@ -23,7 +23,7 @@ second=$!
 wait "$first"
 wait "$second"
 migration_files=("$ROOT"/services/user-center/migrations/*.sql)
-[[ $(psql "$DATABASE_URL" -X -Atc 'SELECT count(*) FROM schema_migrations') == ${#migration_files[@]} ]]
+[[ $(psql "$DATABASE_URL" -X -Atc 'SELECT count(*) FROM schema_migrations') == "${#migration_files[@]}" ]]
 "$RUNNER" >/dev/null
 check_schema_drift() {
   psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -c "$1" >/dev/null

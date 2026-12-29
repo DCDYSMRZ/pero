@@ -11,9 +11,11 @@ mod authorization_code;
 mod client_auth;
 pub(crate) mod client_credentials;
 mod device_code;
+mod grant;
 mod refresh_token_rotation;
 mod token_issuer;
 
+#[derive(Default)]
 pub struct TokenRequest {
     pub grant_type: String,
     pub device_code: Option<String>,
@@ -42,6 +44,10 @@ impl TokenEndpointError {
         Self::OAuth { code, desc: None }
     }
 
+    fn invalid_grant(description: &'static str) -> Self {
+        Self::error_desc(OAuth2ErrorCode::InvalidGrant, description)
+    }
+
     pub(super) fn error_desc(code: OAuth2ErrorCode, desc: impl Into<Cow<'static, str>>) -> Self {
         Self::OAuth {
             code,
@@ -66,45 +72,46 @@ impl<'a> TokenService<'a> {
         limit: u64,
     ) -> Result<crate::db::entity::oauth_clients::Model, TokenEndpointError> {
         // Unauthenticated traffic must not consume another client's shared quota.
-        let client_rate_limit_key = format!(
-            "source:{limit}:{}:{}",
-            if form.grant_type == crate::service::client::SERVICE_GRANT {
-                "machine"
-            } else {
-                "user"
-            },
-            pero_utils::crypto::sha256_hex(source)
-        );
-        let Ok(key) = rl_token.key(&client_rate_limit_key) else {
-            tracing::error!(client_id = %form.client_id, "OAuth token rate-limit key could not be built");
-            return Err(TokenEndpointError::error_desc(
+        let category = if form.grant_type == crate::service::client::SERVICE_GRANT {
+            "machine"
+        } else {
+            "user"
+        };
+        let unavailable = || {
+            TokenEndpointError::error_desc(
                 OAuth2ErrorCode::TemporarilyUnavailable,
                 "OAuth request rate limiter unavailable",
-            ));
+            )
         };
-        match enforce_rate_limit(&self.state.cache, &key, limit).await {
-            Ok(()) => {}
-            Err(RateLimitError::Denied { current, max }) => {
-                tracing::warn!(
-                    client_id = %form.client_id,
-                    current,
-                    max,
-                    "OAuth token request rate limit exceeded"
-                );
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                    "OAuth request rate limit exceeded",
-                ));
-            }
-            Err(RateLimitError::Redis(e)) => {
-                tracing::error!(error = %e, "rate_limit_check redis error");
-                return Err(TokenEndpointError::error_desc(
-                    OAuth2ErrorCode::TemporarilyUnavailable,
-                    "OAuth request rate limiter unavailable",
-                ));
-            }
-        }
-
+        let key = rl_token
+            .key(&format!(
+                "source:{limit}:{category}:{}",
+                pero_utils::crypto::sha256_hex(source)
+            ))
+            .map_err(|_| {
+                tracing::error!(category, "OAuth token rate-limit key could not be built");
+                unavailable()
+            })?;
+        enforce_rate_limit(&self.state.cache, &key, limit)
+            .await
+            .map_err(|error| match error {
+                RateLimitError::Denied { current, max } => {
+                    tracing::warn!(
+                        category,
+                        current,
+                        max,
+                        "OAuth token request rate limit exceeded"
+                    );
+                    TokenEndpointError::error_desc(
+                        OAuth2ErrorCode::TemporarilyUnavailable,
+                        "OAuth request rate limit exceeded",
+                    )
+                }
+                RateLimitError::Redis(error) => {
+                    tracing::error!(%error, "OAuth request rate limiter unavailable");
+                    unavailable()
+                }
+            })?;
         self.authenticate_client(form).await
     }
 

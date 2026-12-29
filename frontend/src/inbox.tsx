@@ -9,7 +9,7 @@ import {
   Stack,
   Typography,
 } from "@mui/material";
-import { NotificationsOutlined } from "@mui/icons-material";
+import NotificationsOutlined from "@mui/icons-material/NotificationsOutlined";
 import { date, request } from "./api";
 import { t } from "./i18n";
 import { Heading, Panel, type Actions } from "./shared";

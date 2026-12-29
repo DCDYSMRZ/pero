@@ -1,13 +1,11 @@
 import "./styles/home.css";
-import {
-  AppsOutlined,
-  ArrowForwardRounded,
-  ChevronRightRounded,
-  FingerprintOutlined,
-  GitHub,
-  GroupsOutlined,
-  ShieldOutlined,
-} from "@mui/icons-material";
+import AppsOutlined from "@mui/icons-material/AppsOutlined";
+import ArrowForwardRounded from "@mui/icons-material/ArrowForwardRounded";
+import ChevronRightRounded from "@mui/icons-material/ChevronRightRounded";
+import FingerprintOutlined from "@mui/icons-material/FingerprintOutlined";
+import GitHub from "@mui/icons-material/GitHub";
+import GroupsOutlined from "@mui/icons-material/GroupsOutlined";
+import ShieldOutlined from "@mui/icons-material/ShieldOutlined";
 import { Button, Container } from "@mui/material";
 import { Link } from "react-router-dom";
 import { FilingLink } from "./components/filing-link";

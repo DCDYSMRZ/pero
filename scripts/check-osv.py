@@ -28,8 +28,11 @@ request = urllib.request.Request(
 )
 with urllib.request.urlopen(request, timeout=60) as response:
     results = json.load(response)["results"]
-if len(results) != len(packages):
+if not isinstance(results, list) or len(results) != len(packages):
     sys.exit("Incomplete OSV response")
+for result in results:
+    if not isinstance(result, dict) or "error" in result or not isinstance(result.get("vulns", []), list):
+        sys.exit("Invalid OSV package result")
 # A truncated response must never be reported as a clean audit.
 if any(result.get("next_page_token") for result in results):
     sys.exit("Incomplete OSV response: pagination required")

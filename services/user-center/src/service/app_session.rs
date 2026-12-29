@@ -1,5 +1,9 @@
 //! Application device admission and independent OAuth client session identities.
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, FromQueryResult, Statement};
+use crate::db::entity::{oauth_clients, sso_sessions};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, DbErr, FromQueryResult, QueryFilter, Statement,
+    sea_query::Expr,
+};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -182,6 +186,33 @@ pub(crate) async fn admit<C: ConnectionTrait>(
     Ok(Some(id))
 }
 
+const SSO_FOR_CLIENT: &str = "SELECT a.sso_session_id AS id
+    FROM client_sessions c JOIN app_sessions a ON a.id=c.app_session_id
+    WHERE c.id=$1 AND a.user_id=$2 AND c.client_id=$3 AND a.app_id=$4
+      AND c.tenant_id IS NOT DISTINCT FROM $5 AND c.revoked_at IS NULL AND a.revoked_at IS NULL";
+
+/// Validate the RP binding and parent session against one database snapshot.
+pub(crate) fn active_session_query(
+    client: &oauth_clients::Model,
+    user: Uuid,
+    sid: Uuid,
+    tenant: Option<Uuid>,
+    idle_ttl: u64,
+) -> sea_orm::Select<sso_sessions::Entity> {
+    crate::db::helper::session::app_query(OffsetDateTime::now_utc(), idle_ttl, client.app_id)
+        .filter(sso_sessions::Column::UserId.eq(user))
+        .filter(Expr::cust_with_values(
+            format!("sso_sessions.id = ({SSO_FOR_CLIENT})"),
+            [
+                sea_orm::Value::from(sid),
+                user.into(),
+                client.id.into(),
+                client.app_id.into(),
+                tenant.into(),
+            ],
+        ))
+}
+
 /// Resolve a signed RP sid to its parent. Callers also check SSO lifetime and grant policy.
 pub async fn sso_for_client<C: ConnectionTrait>(
     db: &C,
@@ -191,11 +222,20 @@ pub async fn sso_for_client<C: ConnectionTrait>(
     app: Uuid,
     tenant: Option<Uuid>,
 ) -> Result<Option<Uuid>, DbErr> {
-    Ok(Id::find_by_statement(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT a.sso_session_id AS id FROM client_sessions c JOIN app_sessions a ON a.id=c.app_session_id
-         WHERE c.id=$1 AND a.user_id=$2 AND c.client_id=$3 AND a.app_id=$4
-           AND c.tenant_id IS NOT DISTINCT FROM $5 AND c.revoked_at IS NULL AND a.revoked_at IS NULL",
-        [sid.into(),user.into(),client.into(),app.into(),tenant.into()])).one(db).await?.map(|r|r.id))
+    Ok(Id::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        SSO_FOR_CLIENT,
+        [
+            sid.into(),
+            user.into(),
+            client.into(),
+            app.into(),
+            tenant.into(),
+        ],
+    ))
+    .one(db)
+    .await?
+    .map(|r| r.id))
 }
 
 pub async fn prune<C: ConnectionTrait>(

@@ -1,5 +1,7 @@
 import { can, isSuper } from "./permissions";
-import { AddRounded, EditRounded, MoreHorizRounded } from "@mui/icons-material";
+import AddRounded from "@mui/icons-material/AddRounded";
+import EditRounded from "@mui/icons-material/EditRounded";
+import MoreHorizRounded from "@mui/icons-material/MoreHorizRounded";
 import {
   Alert,
   Button,

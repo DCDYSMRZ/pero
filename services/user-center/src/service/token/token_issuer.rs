@@ -1,6 +1,8 @@
-use crate::db::entity::oauth_clients as oc;
+use super::{OAuth2ErrorCode, TokenEndpointError};
+use crate::db::entity::{oauth_clients as oc, refresh_tokens, sso_sessions};
 use crate::service::tenant_context::TenantContext;
 use crate::state::app::AppState;
+use sea_orm::{ConnectionTrait, EntityTrait, Set};
 use time::OffsetDateTime;
 
 pub(super) struct TokenIssuer<'a> {
@@ -23,13 +25,11 @@ impl<'a> TokenIssuer<'a> {
         client: &'a oc::Model,
         signing: &'a crate::db::helper::signing_key::SigningKeyMaterial,
         tenant: Option<&'a TenantContext>,
-    ) -> Result<Self, super::TokenEndpointError> {
+    ) -> Result<Self, TokenEndpointError> {
         let now = OffsetDateTime::now_utc();
         let end = tenant.and_then(|t| t.access_until);
         if end.is_some_and(|end| (end - now).whole_seconds() < 1) {
-            return Err(super::TokenEndpointError::error(
-                super::OAuth2ErrorCode::InvalidGrant,
-            ));
+            return Err(TokenEndpointError::error(OAuth2ErrorCode::InvalidGrant));
         }
         Ok(Self {
             issued: now,
@@ -47,8 +47,43 @@ impl<'a> TokenIssuer<'a> {
             .map_or(expiry, |end| end.min(expiry))
     }
 
-    pub(super) fn refresh_expires_at(&self) -> OffsetDateTime {
-        self.expires_at(self.client.refresh_token_ttl_seconds)
+    /// Persist the original grant, even when the new access token is downscoped.
+    pub(super) async fn issue_refresh_token(
+        &self,
+        db: &impl ConnectionTrait,
+        session: &sso_sessions::Model,
+        client_session_id: uuid::Uuid,
+        granted_scopes: &[String],
+        now: OffsetDateTime,
+    ) -> Result<String, TokenEndpointError> {
+        let raw = pero_utils::crypto::generate_token();
+        let record = refresh_tokens::ActiveModel {
+            id: Set(uuid::Uuid::now_v7()),
+            token_hash: Set(pero_utils::crypto::sha256_hex(&raw)),
+            user_id: Set(session.user_id),
+            app_id: Set(self.client.app_id),
+            tenant_id: Set(self.tenant.map(|c| c.tenant_id)),
+            tenant_version: Set(self.tenant.map(|c| c.tenant_version)),
+            tenant_member_version: Set(self.tenant.map(|c| c.tenant_member_version)),
+            client_id: Set(self.client.id),
+            session_id: Set(session.id),
+            client_session_id: Set(Some(client_session_id)),
+            scopes: Set(granted_scopes.to_vec()),
+            created_at: Set(now),
+            expires_at: Set(self.expires_at(self.client.refresh_token_ttl_seconds)),
+            revoked_at: Set(None),
+            revoke_reason: Set(None),
+        };
+        match refresh_tokens::Entity::insert(record)
+            .exec_without_returning(db)
+            .await
+        {
+            Ok(1) => Ok(raw),
+            _ => {
+                tracing::error!("Refresh token insert failed");
+                Err(TokenEndpointError::error(OAuth2ErrorCode::ServerError))
+            }
+        }
     }
 
     pub(super) fn ttl(&self, configured: i32) -> i64 {
@@ -93,7 +128,7 @@ impl<'a> TokenIssuer<'a> {
         &self,
         user: &crate::db::entity::users::Model,
         scopes: &[String],
-        session: &crate::db::entity::sso_sessions::Model,
+        session: &sso_sessions::Model,
         client_session_id: uuid::Uuid,
         claims: AuthorizationCodeClaims<'_>,
     ) -> Result<String, jsonwebtoken::errors::Error> {

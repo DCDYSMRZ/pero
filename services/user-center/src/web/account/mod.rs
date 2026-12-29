@@ -23,7 +23,7 @@ pub fn routes() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         )
         .route("/account/messages", get(inbox::list).post(inbox::update))
-        .route("/account/messages/summary", get(inbox::summary))
+        .route("/account/messages/summary", get(inbox::unread_count))
         .route(
             "/account/applications/{id}/preferences",
             post(admission::preferences),

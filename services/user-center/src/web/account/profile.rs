@@ -1,11 +1,10 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::CookieJar;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{ActiveModelTrait, DbBackend, FromQueryResult, Set, Statement, TransactionTrait};
 
 use super::security::AccountContext;
 use crate::db::entity::users;
-use crate::service::password::PasswordIdentityService;
 use crate::state::app::AppState;
 use crate::web::account::dto::{ProfileForm, ProfileUser, ProfileView};
 use crate::web::util;
@@ -24,37 +23,32 @@ pub async fn get(
 
     let (jar, csrf_token) = state.web_security().ensure_csrf(jar);
 
-    let pending_requests = match crate::db::entity::contact_change_requests::Entity::find()
-        .filter(crate::db::entity::contact_change_requests::Column::UserId.eq(user.id))
-        .filter(
-            crate::db::entity::contact_change_requests::Column::Status
-                .eq(crate::db::enums::ContactChangeStatus::Pending),
-        )
-        .filter(
-            crate::db::entity::contact_change_requests::Column::ExpiresAt
-                .gt(time::OffsetDateTime::now_utc()),
-        )
-        .all(&state.db)
-        .await
+    // A partial unique index allows one pending change per channel. Fetch
+    // only the fields displayed here, without password or verification hashes.
+    #[derive(FromQueryResult)]
+    struct ProfileStatus {
+        has_password: bool,
+        pending_email_nonce: String,
+        pending_email_value: String,
+        pending_phone_nonce: String,
+        pending_phone_value: String,
+    }
+    let status = match ProfileStatus::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT EXISTS (SELECT 1 FROM identities WHERE user_id=$1 AND kind='password'
+                        AND unbound_at IS NULL) AS has_password,
+            COALESCE(max(nonce) FILTER (WHERE change_type='email'), '') AS pending_email_nonce,
+            COALESCE(max(new_value::text) FILTER (WHERE change_type='email'), '') AS pending_email_value,
+            COALESCE(max(nonce) FILTER (WHERE change_type='phone'), '') AS pending_phone_nonce,
+            COALESCE(max(new_value::text) FILTER (WHERE change_type='phone'), '') AS pending_phone_value
+         FROM contact_change_requests WHERE user_id=$1 AND status='pending' AND expires_at>$2",
+        [user.id.into(), time::OffsetDateTime::now_utc().into()],
+    ))
+    .one(&state.db)
+    .await
     {
-        Ok(rows) => rows,
-        Err(error) => return crate::web::util::dependency_error(error),
-    };
-
-    let (pending_email_nonce, pending_email_value) = pending_requests
-        .iter()
-        .find(|r| r.change_type == crate::db::enums::ContactChangeType::Email)
-        .map(|r| (r.nonce.clone(), r.new_value.clone()))
-        .unwrap_or_default();
-
-    let (pending_phone_nonce, pending_phone_value) = pending_requests
-        .iter()
-        .find(|r| r.change_type == crate::db::enums::ContactChangeType::Phone)
-        .map(|r| (r.nonce.clone(), r.new_value.clone()))
-        .unwrap_or_default();
-
-    let has_password = match PasswordIdentityService::find(&state.db, user.id).await {
-        Ok(identity) => identity.is_some(),
+        Ok(Some(status)) => status,
+        Ok(None) => return util::dependency_error("Missing profile status"),
         Err(error) => return util::dependency_error(error),
     };
 
@@ -67,11 +61,11 @@ pub async fn get(
         nickname: user.nickname.unwrap_or_default(),
         avatar_url: user.avatar_url.unwrap_or_default(),
         created_at: user.created_at,
-        pending_email_nonce,
-        pending_email_value,
-        pending_phone_nonce,
-        pending_phone_value,
-        has_password,
+        pending_email_nonce: status.pending_email_nonce,
+        pending_email_value: status.pending_email_value,
+        pending_phone_nonce: status.pending_phone_nonce,
+        pending_phone_value: status.pending_phone_value,
+        has_password: status.has_password,
     };
 
     let tpl = ProfileView {

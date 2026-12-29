@@ -86,14 +86,14 @@ pub async fn membership(
     State(s): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut f): Form<MembershipInput>,
+    Form(f): Form<MembershipInput>,
 ) -> Response {
     let result = async {
         let (db, c) = authenticate(
             &s,
             &headers,
-            &mut f.client_id,
-            &mut f.client_secret,
+            f.client_id,
+            f.client_secret,
             &format!("tenant-sync:{}", source.for_rate_limit()),
         )
         .await
@@ -120,7 +120,7 @@ pub async fn memberships(
     State(s): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut f): Form<Request>,
+    Form(f): Form<Request>,
 ) -> Response {
     let result = async {
         if f.after_tenant_id.is_some() != f.after_user_id.is_some() {
@@ -129,8 +129,8 @@ pub async fn memberships(
         let (db, c) = authenticate(
             &s,
             &headers,
-            &mut f.client_id,
-            &mut f.client_secret,
+            f.client_id,
+            f.client_secret,
             &format!("reconcile:{}", source.for_rate_limit()),
         )
         .await
@@ -189,7 +189,7 @@ pub async fn accounts(
     State(s): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut f): Form<AccountsRequest>,
+    Form(f): Form<AccountsRequest>,
 ) -> Response {
     let result = async {
         let limit = f.limit.unwrap_or(account_sync::MAX_PAGE_SIZE);
@@ -203,8 +203,8 @@ pub async fn accounts(
         let (db, c) = authenticate(
             &s,
             &headers,
-            &mut f.client_id,
-            &mut f.client_secret,
+            f.client_id,
+            f.client_secret,
             &format!("reconcile:{}", source.for_rate_limit()),
         )
         .await
@@ -301,14 +301,14 @@ pub async fn tenant(
     State(s): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut f): Form<TenantInput>,
+    Form(f): Form<TenantInput>,
 ) -> Response {
     let result = async {
         let (db, c) = authenticate(
             &s,
             &headers,
-            &mut f.client_id,
-            &mut f.client_secret,
+            f.client_id,
+            f.client_secret,
             &format!("reconcile:{}", source.for_rate_limit()),
         )
         .await
@@ -336,7 +336,7 @@ pub async fn tenants(
     State(s): State<AppState>,
     source: pero_api_axum::extractor::ClientIp,
     headers: HeaderMap,
-    Form(mut f): Form<Request>,
+    Form(f): Form<Request>,
 ) -> Response {
     let result = async {
         if f.after_user_id.is_some() {
@@ -345,8 +345,8 @@ pub async fn tenants(
         let (db, c) = authenticate(
             &s,
             &headers,
-            &mut f.client_id,
-            &mut f.client_secret,
+            f.client_id,
+            f.client_secret,
             &format!("reconcile:{}", source.for_rate_limit()),
         )
         .await

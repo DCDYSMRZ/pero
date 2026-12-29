@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use http::HeaderMap;
 use pero_error::{AppError, ErrorKind};
 use pero_http_client_core::{
     HttpClient, HttpClientConfig, HttpClientResult, HttpResponse, RetryConfig,
@@ -88,32 +87,38 @@ impl HttpClient for ReqwestHttpClient {
                 "Invalid public HTTPS endpoint",
             ));
         }
-        if !self.retry.enabled
-            || !request.method().is_idempotent()
-            || request
+        let retries = if self.retry.enabled
+            && request.method().is_idempotent()
+            && request
                 .extensions()
                 .get::<pero_http_client_core::NoRetry>()
-                .is_some()
+                .is_none()
         {
-            let req = convert_request(&self.client, request)?;
-            let response = self.client.execute(req).await.map_err(map_reqwest_error)?;
-            return read_response(response, self.max_response_bytes).await;
-        }
-
-        let mut attempt = 0;
-        loop {
-            if attempt > 0 {
-                tokio::time::sleep(self.retry.delay_for_attempt(attempt)).await;
-            }
-            let req = convert_request(&self.client, request.clone())?;
-            match self.client.execute(req).await {
+            self.retry.max_retries
+        } else {
+            0
+        };
+        // Convert once. Reqwest clones its buffered body by reference, and the
+        // final attempt consumes the original request without another copy.
+        let request = convert_request(&self.client, request)?;
+        for attempt in 1..=retries {
+            let Some(copy) = request.try_clone() else {
+                break;
+            };
+            match self.client.execute(copy).await {
                 Ok(response) => return read_response(response, self.max_response_bytes).await,
-                Err(err) if attempt < self.retry.max_retries && is_retryable(&err) => {
-                    attempt += 1;
+                Err(err) if is_retryable(&err) => {
+                    tokio::time::sleep(self.retry.delay_for_attempt(attempt)).await;
                 }
                 Err(err) => return Err(map_reqwest_error(err)),
             }
         }
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(map_reqwest_error)?;
+        read_response(response, self.max_response_bytes).await
     }
 }
 
@@ -151,7 +156,6 @@ pub async fn read_response(
     limit: usize,
 ) -> HttpClientResult<HttpResponse> {
     let status = response.status();
-    let headers: HeaderMap = response.headers().clone();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(map_reqwest_error)? {
         if chunk.len() > limit.saturating_sub(body.len()) {
@@ -164,7 +168,7 @@ pub async fn read_response(
     }
     Ok(HttpResponse {
         status,
-        headers,
+        headers: std::mem::take(response.headers_mut()),
         body,
     })
 }
@@ -291,6 +295,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, http::StatusCode::FOUND);
+        assert_eq!(
+            response.headers[http::header::LOCATION],
+            "http://127.0.0.1:1/private"
+        );
         server.await.unwrap();
     }
 

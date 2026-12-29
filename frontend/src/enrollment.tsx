@@ -1,4 +1,5 @@
-import { StarOutlineRounded, StarRounded } from "@mui/icons-material";
+import StarOutlineRounded from "@mui/icons-material/StarOutlineRounded";
+import StarRounded from "@mui/icons-material/StarRounded";
 import { useAction } from "./use-action";
 import { can } from "./permissions";
 import { useState } from "react";

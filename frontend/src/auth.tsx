@@ -2,11 +2,9 @@ import { DeviceAuthorization } from "./device-authorization";
 import { AuthorizationScopes } from "./components/authorization-scopes";
 import { PasskeyLogin } from "./passkeys";
 import { ProviderIcon } from "./components/provider-icon";
-import {
-  MailOutlineRounded,
-  PersonOutlineRounded,
-  SmartphoneRounded,
-} from "@mui/icons-material";
+import MailOutlineRounded from "@mui/icons-material/MailOutlineRounded";
+import PersonOutlineRounded from "@mui/icons-material/PersonOutlineRounded";
+import SmartphoneRounded from "@mui/icons-material/SmartphoneRounded";
 import { Alert, Box, Button, Divider, Stack, Typography } from "@mui/material";
 import { useState } from "react";
 import { useAction } from "./use-action";

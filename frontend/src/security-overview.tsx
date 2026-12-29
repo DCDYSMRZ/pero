@@ -1,14 +1,12 @@
 import "./styles/security.css";
-import {
-  ArrowForwardRounded,
-  DevicesOutlined,
-  FingerprintOutlined,
-  KeyOutlined,
-  MailOutlineRounded,
-  PersonRemoveOutlined,
-  SecurityOutlined,
-  VerifiedUserOutlined,
-} from "@mui/icons-material";
+import ArrowForwardRounded from "@mui/icons-material/ArrowForwardRounded";
+import DevicesOutlined from "@mui/icons-material/DevicesOutlined";
+import FingerprintOutlined from "@mui/icons-material/FingerprintOutlined";
+import KeyOutlined from "@mui/icons-material/KeyOutlined";
+import MailOutlineRounded from "@mui/icons-material/MailOutlineRounded";
+import PersonRemoveOutlined from "@mui/icons-material/PersonRemoveOutlined";
+import SecurityOutlined from "@mui/icons-material/SecurityOutlined";
+import VerifiedUserOutlined from "@mui/icons-material/VerifiedUserOutlined";
 import { Alert, Box, Button, Card, Stack, Typography } from "@mui/material";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";

@@ -1,4 +1,5 @@
-import { CheckRounded, TranslateRounded } from "@mui/icons-material";
+import CheckRounded from "@mui/icons-material/CheckRounded";
+import TranslateRounded from "@mui/icons-material/TranslateRounded";
 import { Button, ListItemText, Menu, MenuItem } from "@mui/material";
 import { useState } from "react";
 import { t, useLocale } from "./i18n";

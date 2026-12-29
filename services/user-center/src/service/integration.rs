@@ -210,14 +210,14 @@ pub async fn finish(
         .ok_or(ManagementError::Invalid("integration_token_invalid"))?;
     let kid = pero_utils::oauth::jwt::decode_jwt_kid(id_token)
         .map_err(|_| ManagementError::Invalid("integration_token_invalid"))?;
-    let key = crate::db::helper::signing_key::find_verification_key_by_kid(&state.db, &kid)
+    let key = crate::db::helper::signing_key::verification_public_key(&state.db, &kid)
         .await?
         .ok_or(ManagementError::Invalid("integration_token_invalid"))?;
     let claims = pero_utils::oauth::jwt::verify_id_token(
         id_token,
         &state.config.oidc.issuer,
         &c.identifier,
-        &key.public_key_pem,
+        &key,
     )
     .map_err(|_| ManagementError::Invalid("integration_token_invalid"))?;
     let access = crate::service::token_status::active_access(state, &token.access_token)
