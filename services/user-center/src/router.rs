@@ -46,6 +46,35 @@ pub fn build(state: AppState) -> Router {
         .layer(set_req_id)
         .layer(body_limit)
         .layer(process_time)
+        .layer(axum::middleware::from_fn_with_state(
+            state.monitor.clone(),
+            observe_request,
+        ))
         .layer(client_ip)
         .with_state(state)
+}
+
+// The inner timing layer owns the clock and overwrites this response header.
+async fn observe_request(
+    axum::extract::State(monitor): axum::extract::State<
+        std::sync::Arc<crate::service::monitor::Monitor>,
+    >,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    let response = next.run(request).await;
+    if let Some(path) = path
+        && let Some(ms) = response
+            .headers()
+            .get(pero_api_axum::headers::X_PROCESS_TIME_MS)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+    {
+        monitor.observe(path.as_str(), response.status(), ms);
+    }
+    response
 }

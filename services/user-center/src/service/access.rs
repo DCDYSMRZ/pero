@@ -449,6 +449,13 @@ pub(crate) async fn activate_organization(
         .is_some())
 }
 
+pub(super) const SUPER_ADMIN_ACCESS_SQL: &str =
+    "SELECT 1 FROM admin_roles r JOIN apps a ON a.id = $2
+     WHERE r.user_id = $1 AND r.role = 'super_admin' AND NOT a.system AND a.status = 'active'
+       AND EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)
+       AND NOT EXISTS (SELECT 1 FROM effective_user_app_access
+                       WHERE user_id=$1 AND app_id=$2 AND admission_origin<>'none')";
+
 pub(crate) async fn can_open_super_admin_access<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
@@ -456,11 +463,7 @@ pub(crate) async fn can_open_super_admin_access<C: ConnectionTrait>(
 ) -> Result<bool, sea_orm::DbErr> {
     db.query_one_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "SELECT 1 FROM admin_roles r JOIN apps a ON a.id = $2
-         WHERE r.user_id = $1 AND r.role = 'super_admin' AND NOT a.system AND a.status = 'active'
-           AND EXISTS (SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)
-           AND NOT EXISTS (SELECT 1 FROM effective_user_app_access
-                           WHERE user_id=$1 AND app_id=$2 AND admission_origin<>'none')",
+        SUPER_ADMIN_ACCESS_SQL,
         [user.into(), app.into()],
     ))
     .await
@@ -564,21 +567,31 @@ pub async fn lock_grant_access<C: ConnectionTrait>(
         }))
 }
 
+pub(super) const FIRST_LOGIN_POLICY_SQL: &str =
+    "SELECT p.version,p.domains FROM registration_policies p JOIN apps a ON a.id=p.app_id
+     WHERE a.id=$2 AND a.status='active' AND NOT a.system AND a.tenant_mode<>'organization'
+       AND p.first_login_auto_access AND p.mode='self_service' AND NOT p.approval_required
+       AND EXISTS(SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)
+       AND NOT EXISTS(SELECT 1 FROM admin_roles WHERE user_id=$1 AND role='super_admin')
+       AND NOT EXISTS(SELECT 1 FROM user_app_access WHERE user_id=$1 AND app_id=$2)
+       AND NOT EXISTS(SELECT 1 FROM current_app_requests WHERE user_id=$1 AND app_id=$2 AND status IN ('pending','rejected'))";
+
 /// A preview only. A historical grant (including a settled expiry) never qualifies.
 pub(crate) async fn first_login_policy<C: ConnectionTrait>(
     db: &C,
     user: Uuid,
     app: Uuid,
 ) -> Result<Option<i64>, sea_orm::DbErr> {
-    let Some(row)=db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT p.version,p.domains FROM registration_policies p JOIN apps a ON a.id=p.app_id
-        WHERE a.id=$2 AND a.status='active' AND NOT a.system AND a.tenant_mode<>'organization'
-          AND p.first_login_auto_access AND p.mode='self_service' AND NOT p.approval_required
-          AND EXISTS(SELECT 1 FROM registration_policies WHERE app_id IS NULL AND NOT emergency_stop)
-          AND NOT EXISTS(SELECT 1 FROM admin_roles WHERE user_id=$1 AND role='super_admin')
-          AND NOT EXISTS(SELECT 1 FROM user_app_access WHERE user_id=$1 AND app_id=$2)
-          AND NOT EXISTS(SELECT 1 FROM current_app_requests WHERE user_id=$1 AND app_id=$2 AND status IN ('pending','rejected'))",
-        [user.into(),app.into()])).await? else{return Ok(None)};
+    let Some(row) = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            FIRST_LOGIN_POLICY_SQL,
+            [user.into(), app.into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
     let Some(user) = users::Entity::find_by_id(user).one(db).await? else {
         return Ok(None);
     };

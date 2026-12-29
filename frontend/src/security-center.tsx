@@ -1,4 +1,4 @@
-import { Passkeys } from "./passkeys";
+import { Passkeys, PasskeyReauth } from "./passkeys";
 import { AuthLayout } from "./components/auth-layout";
 import { AccountClosure, SecurityOverview } from "./security-overview";
 import HistoryOutlined from "@mui/icons-material/HistoryOutlined";
@@ -147,6 +147,20 @@ export function SecurityCenter({
         </Panel>
       ) : reauth && !mfaOnly ? (
         <Panel title={t("重新验证身份")}>
+          {d.passkey_reauth === null && (
+            <Alert severity="warning" sx={{ mb: 2 }}>
+              {t("通行密钥暂不可用，请重试或使用其他验证方式。")}
+            </Alert>
+          )}
+          {d.passkey_reauth && (
+            <PasskeyReauth
+              key={d.redirect}
+              data={d}
+              mutate={mutate}
+              disabled={busy}
+              onBusyChange={setBusy}
+            />
+          )}
           {d.oidc_reauth_ready ? (
             <FieldsForm
               disabled={busy}
@@ -157,9 +171,11 @@ export function SecurityCenter({
             />
           ) : !d.has_password && !d.providers.length ? (
             <Stack spacing={2}>
-              <Alert severity="warning">
+              <Alert severity={d.passkey_reauth ? "info" : "warning"}>
                 {t(
-                  "请通过已验证联系方式设置本地密码，再登录完成身份验证。未配置恢复方式时，请联系管理员。",
+                  d.passkey_reauth
+                    ? "无法使用通行密钥时，可通过已验证联系方式设置本地密码。未配置恢复方式时，请联系管理员。"
+                    : "请通过已验证联系方式设置本地密码，再登录完成身份验证。未配置恢复方式时，请联系管理员。",
                 )}
               </Alert>
               <Button component={RouterLink} to="/sso/forgot-password">

@@ -1,6 +1,14 @@
 # 应用门户增强
 
-**当前实现**　沿用 `AdmissionView` 和原有应用入口。增加已开通应用的收藏和近 30 天最近打开筛选，扩展搜索到访问资格列表。`POST /account/applications/{id}/preferences` 接受 `favorite|unfavorite|open`，保存至 `user_portal_apps`。后台分批清除满 30 天的打开时间，保留收藏。取消收藏且没有打开记录时立即删除偏好行。保留 `homepage_url` 原样跳转，历史写入失败不阻断访问。分类、指定空间、排序和公告仍为后续设计。
+**当前实现**　登录默认进入 `/account/applications`。`AdmissionView` 未指定版本且没有 `app` 时仍返回全量 `rows`；新页面通过 `portal_version=1` 或 `app` 深链启用分页，使用 `page`（从 1 开始，每页 24 条，`has_next`）、`tab=all|active|available|pending|favorites|recent`、`q`（名称、标识、描述，字面搜索最多 100 字）、`category`（分类 UUID 或 `none`）。按名称、ID 排序，最近打开优先按时间倒排。目录仅包含启用的普通应用。`app` 指定 UUID 时独立返回 `selected_app` 和可用空间，不受当前分页和筛选限制；来自消息的 `reminder` 还须与本人当前提醒一致。旧服务不支持直接定位时提示升级，不能以当前列表第一条代替。
+
+- 在应用详情管理申请、临时访问、续期、撤回、个人应用 MFA 和退出。待审不取消有效资格。提醒使用合并后的有效显式截止，未来 24 小时内显示；仍有已激活且有效的组织来源时单独说明。注销账户在账户安全页。
+- 分页结果的 `observed_at` 是数据库读取目录的时间。可见页面按此时间安排公告、申请和资格的下一次刷新；隐藏时暂停，重新可见时读取当前页面。自动刷新的目录请求带 `X-Pero-Portal-Refresh: 1`，仍验证当前登录，但不延长空闲期限。主动访问、搜索和翻页照常记录活动。
+- `POST /account/applications/{id}/preferences` 保留 `action=favorite|unfavorite|open`，新增 `save_space`（附 `tenant_id`）、`clear_space`。`POST /account/applications/{id}/open` 仅接受 CSRF、可选 `tenant_id` 与 `remember=true`。原生表单返回 303；JSON 请求返回 `redirect`。首次组织开通仍走业务应用原 OAuth 流程，不在门户隐式开通。历史独立限时写入，失败不影响已确认跳转。
+- 迁移 004 仅增加独立表和触发器，不回填。未绑定时仅打开已校验的原主页，保留路径、查询，不追加身份或空间。超管通过应用详情 → 门户设置绑定同一应用支持授权码、启用且已登记 HTTPS `login_uri` 的用户客户端；先确认业务系统支持 `tenant_id` 并能在已有本地会话时重新发起授权。绑定失效停止跳转，修复客户端或显式切换回主页后再打开。
+- `user_portal_spaces` 独立于收藏、近 30 天历史。空间不可用时须重选或清除，物理删除空间保留待重选记录。明确禁止、退出应用和注销清理空间偏好。
+- `/dashboard/portal/categories` 由超管维护最多 200 个分类，名称 1–40 字。停用后归入未分类，重新启用可恢复原关联；删除会解除关联。`/dashboard/apps/{id}/portal` 允许具有该应用 `apps.manage` 的管理员修改分类和最多 300 字的纯文本公告。起止为带时区的 RFC3339，按服务端时间左闭右开，清空撤下。写入携带 `revision` 和 CSRF 并复核近期认证、MFA，冲突返回 409，刷新核对后重试。以上配置不更新令牌版本。
+- 无新增开关。按[迁移规范](database-migrations.md)排空旧实例后整体切换；旧二进制拒绝 004，保留数据并优先向前修复。旧缓存页面仍按原主页打开，不支持指定空间，启用绑定前应刷新页面并验证业务回调。
 
 ---
 

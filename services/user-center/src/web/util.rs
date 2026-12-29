@@ -93,6 +93,10 @@ pub fn management_response(result: Result<(), crate::service::ManagementError>) 
                 "not_found" => axum::http::StatusCode::NOT_FOUND,
                 "access_revision_conflict"
                 | "group_revision_conflict"
+                | "portal_revision_conflict"
+                | "portal_space_changed"
+                | "portal_entry_unavailable"
+                | "reminder_changed"
                 | "access_preview_changed"
                 | "permission_revision_conflict"
                 | "policy_conflict"
